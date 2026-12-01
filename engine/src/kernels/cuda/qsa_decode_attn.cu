@@ -836,11 +836,11 @@ struct SmemDecV70 {
 };
 
 template <int KV_MODE, bool SPLIT_HL>
-__global__ void __launch_bounds__(THREADS_V70, SPLIT_HL ? 2 : 3)
-attn_chunk_v70_mma_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
-                          const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
-                          float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
-                          int n_splits, int cap = 0, long long scratch_stride = 0) {
+__device__ __forceinline__ void
+attn_chunk_v70_mma_body(const float* __restrict__ q, const QsaAttnPools& p, const int32_t* __restrict__ ids,
+                        const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+                        float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+                        int n_splits, int cap, long long scratch_stride) {
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
@@ -1335,6 +1335,27 @@ attn_chunk_v70_mma_kernel(const float* __restrict__ q, QsaAttnPools p, const int
     }
 }
 
+template <int KV_MODE, bool SPLIT_HL>
+__global__ void __launch_bounds__(THREADS_V70, SPLIT_HL ? 2 : 3)
+attn_chunk_v70_mma_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+                          const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+                          float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+                          int n_splits, int cap = 0, long long scratch_stride = 0) {
+    attn_chunk_v70_mma_body<KV_MODE, SPLIT_HL>(q, p, ids, step, n_kv_heads, page_size, scale,
+                                               part_acc, part_m, part_l, n_splits, cap, scratch_stride);
+}
+
+template <int KV_MODE, bool SPLIT_HL>
+__global__ void __launch_bounds__(THREADS_V70, SPLIT_HL ? 2 : 3)
+attn_chunk_slots_v70_mma_kernel(const float* __restrict__ q, QsaAttnSlotPools pools, const int32_t* __restrict__ ids,
+                                const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+                                float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+                                int n_splits, int cap, long long scratch_stride) {
+    const QsaAttnPools p = pools.p[blockIdx.z];
+    attn_chunk_v70_mma_body<KV_MODE, SPLIT_HL>(q, p, ids, step, n_kv_heads, page_size, scale,
+                                               part_acc, part_m, part_l, n_splits, cap, scratch_stride);
+}
+
 int attn_v70_mode() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_ATTN_V70");
@@ -1387,6 +1408,29 @@ void launch_v70_mma_chunks(int mode, int kv_mode, int n_splits, int64_t n_q, cud
         else STRATA_ATTN_V70_L(0, false);
     }
 #undef STRATA_ATTN_V70_L
+}
+
+void launch_v70_mma_slots_chunks(int mode, int kv_mode, int n_splits, int64_t n_q, cudaStream_t st, const float* q,
+                                 const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
+                                 int n_kv_heads, int page_size, float scale, float* part_acc, float* part_m,
+                                 float* part_l, int cap, long long stride) {
+    const dim3 grid((unsigned) n_splits, (unsigned) n_kv_heads, (unsigned) n_q);
+#define STRATA_ATTN_V70_SL(M, HL) \
+    attn_chunk_slots_v70_mma_kernel<M, HL><<<grid, THREADS_V70, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, \
+                                                                         scale, part_acc, part_m, part_l, n_splits, \
+                                                                         cap, stride)
+    if (mode >= 2) {
+        if (kv_mode == 3) STRATA_ATTN_V70_SL(3, true);
+        else if (kv_mode == 2) STRATA_ATTN_V70_SL(2, true);
+        else if (kv_mode == 1) STRATA_ATTN_V70_SL(1, true);
+        else STRATA_ATTN_V70_SL(0, true);
+    } else {
+        if (kv_mode == 3) STRATA_ATTN_V70_SL(3, false);
+        else if (kv_mode == 2) STRATA_ATTN_V70_SL(2, false);
+        else if (kv_mode == 1) STRATA_ATTN_V70_SL(1, false);
+        else STRATA_ATTN_V70_SL(0, false);
+    }
+#undef STRATA_ATTN_V70_SL
 }
 #endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
 
@@ -1824,6 +1868,27 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         if (attn_kv_mode(pools.p[z]) != kv_mode) return false;
     }
     const bool lane_cell = lane_cell_attn();
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    if (!lane_cell && attn_v70_mode() > 0) {
+        const int nsp = attn_v70_splits(cap, s.n_head_kv, n_q);
+        const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+        float* part_acc = scratch;
+        float* part_m = scratch + (size_t) nsp * s.n_head * HD;
+        float* part_l = part_m + (size_t) nsp * s.n_head;
+        const float scale = 1.0f / sqrtf((float) HD);
+        cudaStream_t st = (cudaStream_t) stream;
+        launch_v70_mma_slots_chunks(attn_v70_mode(), kv_mode, nsp, n_q, st, q, pools, ids, steps, (int) s.n_head_kv,
+                                    (int) s.page_size, scale, part_acc, part_m, part_l, (int) cap, stride);
+        launch_merge(attn_merge_v2(), part_acc, part_m, part_l, nsp, steps, attn, stride, (unsigned) s.n_head,
+                     (unsigned) n_q, st);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "qsa_decode_attn_slots (v70): %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return true;
+    }
+#endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
     bool use_pre75 = false;
     if (!lane_cell && pre75_attn()) {

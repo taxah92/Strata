@@ -87,9 +87,9 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
 }
 
 template <int PS_SHIFT>
-__global__ void __launch_bounds__(RT) resolve_kernel_v70(KvStreamMap m, const int32_t* __restrict__ ids,
-                                                         const int32_t* __restrict__ steps, int n_q, int cap,
-                                                         int page_size) {
+__device__ __forceinline__ void resolve_v70_body(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                 const int32_t* __restrict__ steps, int n_q, int cap,
+                                                 int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
@@ -166,12 +166,19 @@ __global__ void __launch_bounds__(RT) resolve_kernel_v70(KvStreamMap m, const in
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < need) m.ctl[3] = 1;
+        if (placed < need) m.ctl[3] += 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
         c[1] += (unsigned long long) s_lookups;
         c[2] += 1ull;
     }
+}
+
+template <int PS_SHIFT>
+__global__ void __launch_bounds__(RT) resolve_kernel_v70(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                         const int32_t* __restrict__ steps, int n_q, int cap,
+                                                         int page_size) {
+    resolve_v70_body<PS_SHIFT>(m, ids, steps, n_q, cap, page_size);
 }
 
 // Flat zero-spill copy kernels (PR 3.3c): scalar pointer args avoid the STACK:88 local spill of `Runs` array
@@ -340,6 +347,51 @@ struct KvCopyGroups {
 };
 static_assert(sizeof(KvCopyGroups) <= 2048, "sm_86 4KB kernel param limit");
 
+// PR 7.2: Zero-spill Volta group resolve & 256-thread flat uint4 copy kernels for multi-slot KV streaming.
+template <int PS_SHIFT>
+__global__ void __launch_bounds__(RT) resolve_groups_v70_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
+                                                                const int32_t* __restrict__ steps, int cap,
+                                                                int page_size) {
+    const unsigned g = blockIdx.x;
+    if ((int) g >= mg.ng) return;
+    const KvStreamMap m = mg.map[g];
+    const int first = mg.first[g];
+    const int n_q = mg.ntok[g];
+    resolve_v70_body<PS_SHIFT>(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
+}
+
+__global__ void __launch_bounds__(CT) copy_groups_v70_kernel(KvCopyGroups cg) {
+    const unsigned g = blockIdx.y;
+    if ((int) g >= cg.ng) return;
+    const int need = __ldg(cg.ctl[g] + 2);
+    if (blockIdx.x >= (unsigned) need) return;
+    const int32_t* miss_block = cg.miss_block[g];
+    const int32_t* miss_slot = cg.miss_slot[g];
+    const int rn = cg.runs[g].n;
+    const uint4* s0 = reinterpret_cast<const uint4*>(cg.runs[g].src[0]);
+    uint4* d0 = reinterpret_cast<uint4*>(cg.runs[g].dst[0]);
+    const int n0 = (int) (cg.runs[g].len[0] / 16);
+    const uint4* s1 = rn > 1 ? reinterpret_cast<const uint4*>(cg.runs[g].src[1]) : nullptr;
+    uint4* d1 = rn > 1 ? reinterpret_cast<uint4*>(cg.runs[g].dst[1]) : nullptr;
+    const int n1 = rn > 1 ? (int) (cg.runs[g].len[1] / 16) : 0;
+    const uint4* s2 = rn > 2 ? reinterpret_cast<const uint4*>(cg.runs[g].src[2]) : nullptr;
+    uint4* d2 = rn > 2 ? reinterpret_cast<uint4*>(cg.runs[g].dst[2]) : nullptr;
+    const int n2 = rn > 2 ? (int) (cg.runs[g].len[2] / 16) : 0;
+    const uint4* s3 = rn > 3 ? reinterpret_cast<const uint4*>(cg.runs[g].src[3]) : nullptr;
+    uint4* d3 = rn > 3 ? reinterpret_cast<uint4*>(cg.runs[g].dst[3]) : nullptr;
+    const int n3 = rn > 3 ? (int) (cg.runs[g].len[3] / 16) : 0;
+    const int n01 = n0 + n1, n012 = n01 + n2, total = n012 + n3;
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long b = __ldg(miss_block + k), sl = __ldg(miss_slot + k);
+        for (int i = threadIdx.x; i < total; i += CT) {
+            if (i < n0) d0[sl * n0 + i] = s0[b * n0 + i];
+            else if (i < n01) { const int j = i - n0; d1[sl * n1 + j] = s1[b * n1 + j]; }
+            else if (i < n012) { const int j = i - n01; d2[sl * n2 + j] = s2[b * n2 + j]; }
+            else { const int j = i - n012; d3[sl * n3 + j] = s3[b * n3 + j]; }
+        }
+    }
+}
+
 // One block per distinct streamed slot: resolves all ntok[g] contiguous rows of slot g in a single epoch.
 __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
                                                             const int32_t* __restrict__ steps, int cap, int page_size) {
@@ -500,9 +552,19 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
     }
     const cudaStream_t cs = (cudaStream_t) stream;
+    const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
+    if (kv_stream_v70_on()) {
+        if (s.page_size == 4)
+            resolve_groups_v70_kernel<2><<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
+        else
+            resolve_groups_v70_kernel<0><<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
+        check("resolve groups v70");
+        copy_groups_v70_kernel<<<dim3(copy_x, (unsigned) g.ng), CT, 0, cs>>>(cg);
+        check("copy groups v70");
+        return;
+    }
     resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
-    const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
     copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
     check("copy groups");
 }
