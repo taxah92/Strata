@@ -54,6 +54,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q8_volta_tc.hpp"
+#include "strata/kernels/q6k_volta_tc.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -1942,6 +1943,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         {wg->native_data, z_ + (size_t) tb * ZV, (int) ZV},
                     };
                     gdn_qkv_z_seg = strata::kernels::q8_volta_decode_seg(segs, 2, xq_, (int) N, n, cs);
+                } else if (!br && wqkv->native_type == 14 && wg->native_type == 14 && n >= 2 && n <= 16 &&
+                           strata::kernels::q6k_volta_decode_seg_enabled()) {
+                    const strata::kernels::Q6KVoltaSeg segs[2] = {
+                        {wqkv->native_data, qkv + (size_t) tb * C, (int) C},
+                        {wg->native_data, z_ + (size_t) tb * ZV, (int) ZV},
+                    };
+                    gdn_qkv_z_seg = strata::kernels::q6k_volta_decode_seg(segs, 2, xq_, (int) N, n, cs);
                 }
                 if (!gdn_qkv_z_seg && side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
@@ -2404,6 +2412,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)},
                         };
                         qsa_kv_seg = strata::kernels::q8_volta_decode_seg(segs, 2, xq_, (int) N, n, cs);
+                    }
+                } else if (wk->native_type == 14 && wv->native_type == 14 && n >= 1 && n <= 16 &&
+                           strata::kernels::q6k_volta_decode_seg_enabled()) {
+                    if (!side_proj && !qbr && n >= 2 && wq->native_type == 14) {
+                        const strata::kernels::Q6KVoltaSeg segs[3] = {
+                            {wq->native_data, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD)},
+                            {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                            {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                        };
+                        qsa_kv_seg = strata::kernels::q6k_volta_decode_seg(segs, 3, xq_, (int) N, n, cs);
+                        qsa_q_seg_done = qsa_kv_seg;
+                    } else if (n >= 2) {
+                        const strata::kernels::Q6KVoltaSeg segs[2] = {
+                            {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                            {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                        };
+                        qsa_kv_seg = strata::kernels::q6k_volta_decode_seg(segs, 2, xq_, (int) N, n, cs);
                     }
                 }
                 if (!qsa_kv_seg) {

@@ -26,6 +26,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/q8_volta_tc.hpp"
+#include "strata/kernels/q6k_volta_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -3794,6 +3795,14 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         strata::dispatch::kernel(strata::dispatch::kDense, 31, ggml_type, n_in, n_out, ncols);
         return;
     }
+    // Clean-room MIT Volta (sm_70) FP16 Tensor Core Q6_K path (PR 7.1, STRATA_DEC_Q6K_V70=0 disables).
+    // Preserves bitwise equality between ncols=1 and ncols=2..16 under g_multi_exact.
+    if (ggml_type == 14 && g_multi_exact && n_in >= 256 && (n_in & 255) == 0 &&
+        q6k_volta_decode_should_use_single(ncols, n_out) &&
+        q6k_volta_decode_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 32, ggml_type, n_in, n_out, ncols);
+        return;
+    }
     // more columns than one launch takes: ceil(ncols / MAX_NCOLS) passes over the same weights.  Every column of a
     // multi-column pass is bitwise the single-column result (bench/micro/native_mmvq_multi.cpp), so the split changes no
     // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.  (Never reached by a
@@ -4231,6 +4240,11 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
     if (g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
+        return false;
+    }
+    // When Volta sm_70 FP16 TC covers Q6_K (PR 7.1), decline native_mmvq_il so callers skip
+    // the redundant native_q8_1_interleave launch and dispatch straight into q6k_volta_decode_mmvq.
+    if (g_tune_rows == 0 && ggml_type == 14 && q6k_volta_decode_should_use_single(ncols, n_out)) {
         return false;
     }
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&

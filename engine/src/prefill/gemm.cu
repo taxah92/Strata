@@ -18,6 +18,7 @@
 #if !defined(__HIPCC__)
 #include "strata/prefill/dense_fp4_tc.hpp"
 #include "strata/kernels/q8_volta_tc.hpp"
+#include "strata/kernels/q6k_volta_tc.hpp"
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
 #include "gemm_mxfp8.cuh"
@@ -1545,6 +1546,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (ggml_type == 8 && (ldx == 0 || ldx == K) &&
         strata::kernels::q8_volta_prefill_should_use(T, N, K) &&
         strata::kernels::q8_volta_prefill_gemm(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
+        return;
+    }
+    if (ggml_type == 14 && (ldx == 0 || ldx == K) &&
+        strata::kernels::q6k_volta_prefill_should_use(T, N, K) &&
+        strata::kernels::q6k_volta_prefill_gemm(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
 #endif

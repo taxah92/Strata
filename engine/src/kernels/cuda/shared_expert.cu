@@ -28,6 +28,7 @@
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q8_volta_tc.hpp"
+#include "strata/kernels/q6k_volta_tc.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -230,10 +231,17 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
     // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
     // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.
-    const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
+    bool gu_seg_done = false;
+    if (nw.gate_type == 14 && nw.up_type == 14 && n_tok >= 2 && n_tok <= 16 && q6k_volta_decode_seg_enabled()) {
+        const Q6KVoltaSeg segs[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
+        gu_seg_done = q6k_volta_decode_seg(segs, 2, x_q8_1, (int) n_embd, n_tok, stream);
+    }
+    const bool use_gu_il = !gu_seg_done && (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
                            (native_mmvq_il_supported(nw.gate_type, n_tok, (int) n_ff) ||
                             native_mmvq_il_supported(nw.up_type, n_tok, (int) n_ff));
-    if (use_gu_il) {
+    if (gu_seg_done) {
+        // Done by Volta Q6_K segmented TC launch.
+    } else if (use_gu_il) {
         native_q8_1_interleave(x_q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
         native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_1_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
