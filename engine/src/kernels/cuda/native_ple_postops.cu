@@ -414,6 +414,57 @@ ple_conv_add_hist_v70_kernel(float* __restrict__ history, const float* __restric
     for (int r = 0; r < HISTORY; ++r) hcol[r] = h[r];
 }
 
+template <bool WriteSnap>
+__global__ void __launch_bounds__(128, 4)
+ple_conv_add_slots_v70_kernel(PleSlotGroups groups, const float* __restrict__ normalized,
+                              const uint16_t* __restrict__ weights, float* __restrict__ hidden,
+                              const float* __restrict__ value, const float* __restrict__ gate,
+                              float* __restrict__ snap) {
+    const int gi = blockIdx.y;
+    if (gi >= groups.ng) return;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= D) return;
+    const int h_idx = c / N;
+    const int d_idx = c - h_idx * N;
+
+    const uint2 wraw = *reinterpret_cast<const uint2*>(weights + (size_t) c * 4);
+    const float w0 = __half2float(__ushort_as_half((uint16_t) (wraw.x & 0xFFFFu)));
+    const float w1 = __half2float(__ushort_as_half((uint16_t) (wraw.x >> 16)));
+    const float w2 = __half2float(__ushort_as_half((uint16_t) (wraw.y & 0xFFFFu)));
+    const float w3 = __half2float(__ushort_as_half((uint16_t) (wraw.y >> 16)));
+
+    float* hcol = groups.history[gi] + (size_t) c * HISTORY;
+    float h[HISTORY];
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) h[r] = hcol[r];
+
+    const int t0 = groups.first[gi];
+    const int t1 = t0 + groups.ntok[gi];
+    for (int t = t0; t < t1; ++t) {
+        const float xn = normalized[(size_t) t * D + c];
+        float sum = __fmul_rn(h[0], w0);
+        sum = __fadd_rn(sum, __fmul_rn(h[3], w1));
+        sum = __fadd_rn(sum, __fmul_rn(h[6], w2));
+        sum = __fadd_rn(sum, __fmul_rn(xn,   w3));
+        const float act = sum / (1.0f + expf(-sum));
+        const float gv = __fmul_rn(value[(size_t) t * N + d_idx], gate[(size_t) t * H + h_idx]);
+        const size_t idx = (size_t) t * D + c;
+        hidden[idx] = __fadd_rn(hidden[idx], __fadd_rn(gv, act));
+
+#pragma unroll
+        for (int r = 0; r < HISTORY - 1; ++r) h[r] = h[r + 1];
+        h[HISTORY - 1] = xn;
+
+        if constexpr (WriteSnap) {
+            float* out = snap + (size_t) t * HISTORY * D + (size_t) c * HISTORY;
+#pragma unroll
+            for (int r = 0; r < HISTORY; ++r) out[r] = h[r];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) hcol[r] = h[r];
+}
+
 __global__ void __launch_bounds__(128, 4)
 ple_conv_add_tree_v70_kernel(const float* __restrict__ history, const float* __restrict__ normalized,
                              const uint16_t* __restrict__ weights, float* __restrict__ hidden,
@@ -631,6 +682,53 @@ void native_ple_postops_tree_snap(float* key, float* hidden, const float* value,
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
     conv_residual_tree_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T, ple_tap);
     history_tree_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, ple_hist_src, snap);
+    launch_check();
+}
+
+void native_ple_postops_slots_snap(float* key, float* hidden, const float* value, const PleSlotGroups& groups,
+                                   const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
+                                   float* snap, void* stream) {
+    if (!stream || T <= 0 || T > kWindowMaxT || groups.ng <= 0 || groups.ng > kWindowMaxT ||
+        !key || !hidden || !value || !query_norm || !gated || !gate)
+        throw std::invalid_argument("native PLE postops slots: null input or invalid groups");
+    for (int i = 0; i < groups.ng; ++i) {
+        if (!groups.history[i] || groups.first[i] < 0 || groups.ntok[i] <= 0 ||
+            groups.first[i] + groups.ntok[i] > T)
+            throw std::invalid_argument("native PLE postops slots: invalid group bounds");
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    const unsigned rows = unsigned(T) * H;
+    const float inv_sqrt_n = 1.0f / std::sqrt(float(N));
+    if (ple_fused_v70_enabled()) {
+        ple_norm_gate_v70_kernel<true><<<rows, 512, 0, st>>>(key, hidden, w.norm_key, w.norm_query, gate, inv_sqrt_n, N, NG_RMS_EPS);
+        ple_bcast_norm_v70_kernel<true><<<rows, 512, 0, st>>>(value, gate, w.norm_conv, query_norm, N, NG_RMS_EPS);
+        const dim3 grid(unsigned(D / 128), unsigned(groups.ng));
+        if (snap != nullptr)
+            ple_conv_add_slots_v70_kernel<true><<<grid, 128, 0, st>>>(groups, query_norm, w.conv1d_f16, hidden, value, gate, snap);
+        else
+            ple_conv_add_slots_v70_kernel<false><<<grid, 128, 0, st>>>(groups, query_norm, w.conv1d_f16, hidden, value, gate, nullptr);
+        launch_check();
+        return;
+    }
+    // Non-v70 fallback: shared per-row norms + per-group conv/history
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, inv_sqrt_n);
+    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
+    for (int i = 0; i < groups.ng; ++i) {
+        const int f = groups.first[i], nt = groups.ntok[i];
+        const unsigned gblocks = unsigned((size_t(nt) * D + 255) / 256);
+        conv_residual_batch_kernel<<<gblocks, 256, 0, st>>>(groups.history[i], query_norm + (size_t) f * D,
+                                                           w.conv1d_f16, hidden + (size_t) f * D,
+                                                           gated + (size_t) f * D, nt);
+        if (snap != nullptr)
+            history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(groups.history[i], query_norm + (size_t) f * D,
+                                                               nt, snap + (size_t) f * HISTORY * D);
+        else
+            history_batch_kernel<<<D / 256, 256, 0, st>>>(groups.history[i], query_norm + (size_t) f * D, nt);
+    }
     launch_check();
 }
 

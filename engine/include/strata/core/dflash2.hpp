@@ -141,6 +141,8 @@ public:
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+    /// Non-blocking poll for draft_launch (STRATA_PIPED_DF2): returns 0 if still running, 1 once done (and writes picks), -1 on error.
+    int draft_poll(int32_t* drafts, float* probs, std::string& err);
 
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
@@ -273,7 +275,7 @@ private:
     bool ctx_pending_ = false;      ///< context_async() queued rows nobody has waited for yet
     int32_t epoch_ = 0;             ///< stamped into the ring tags: a new epoch makes every older slot invalid
     int64_t* tag_ = nullptr;        ///< per ring slot: (epoch << 32 | position) of the row it holds, -1 none
-    cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
+    cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr, ev_done_ = nullptr;
     bool timing_ = false;
     bool launched_ = false;         ///< draft_launch ran, draft_finish has not
     int launch_n_ = 0;

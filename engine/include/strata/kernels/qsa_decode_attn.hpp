@@ -15,6 +15,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 
@@ -52,7 +53,7 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
-constexpr int kQsaAttnMaxSlots = 8;
+constexpr int kQsaAttnMaxSlots = kWindowMaxT;
 
 /// One KV pool set per query of a qsa_decode_attn_slots call (passed by value as a kernel argument).
 struct QsaAttnSlotPools {

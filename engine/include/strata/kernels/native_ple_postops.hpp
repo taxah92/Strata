@@ -1,5 +1,6 @@
 #pragma once
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 namespace strata::kernels {
 
@@ -52,5 +53,20 @@ bool native_ple_fused_v70_enabled();
 void native_ple_postops_tree_snap(float* key, float* hidden, const float* value, const float* history,
                                   const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
                                   const int32_t* ple_tap, const int32_t* ple_hist_src, float* snap, void* stream);
+
+/// PR 7.2: Multi-slot fused Volta PLE postops for batch windows: each group g owns contiguous rows
+/// [first[g], first[g] + ntok[g]) and advances its own `history[g]` (9 x 10240). When `snap != nullptr`,
+/// also writes per-row history snapshots `snap[t]` (matching the per-token batch loop bitwise).
+struct PleSlotGroups {
+    int ng = 0;
+    float* history[kWindowMaxT] = {};
+    int first[kWindowMaxT] = {};
+    int ntok[kWindowMaxT] = {};
+};
+static_assert(sizeof(PleSlotGroups) <= 2048, "sm_86 4KB kernel param limit");
+
+void native_ple_postops_slots_snap(float* key, float* hidden, const float* value, const PleSlotGroups& groups,
+                                   const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
+                                   float* snap, void* stream);
 
 } // namespace strata::kernels

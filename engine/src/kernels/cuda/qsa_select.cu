@@ -2754,10 +2754,10 @@ __device__ __forceinline__ void sel_v70_score_tile(SelV70Smem<NTILES, NGROUPS, H
 }
 
 template <int NTILES, int NGROUPS, bool HI_ONLY>
-__global__ void __launch_bounds__(NGROUPS * 128)
-block_scores_v70_decode_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
-                               const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq,
-                               int64_t max_blocks, float* __restrict__ out) {
+__device__ __forceinline__ void
+block_scores_v70_decode_body(const float* __restrict__ pooled, const float* __restrict__ dead,
+                             const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq,
+                             int64_t max_blocks, float* __restrict__ out) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& S = *reinterpret_cast<SelV70Smem<NTILES, NGROUPS, HI_ONLY>*>(smem_raw);
     constexpr int NB = NGROUPS * 32;
@@ -2808,6 +2808,29 @@ block_scores_v70_decode_kernel(const float* __restrict__ pooled, const float* __
         first = false;
         sel_v70_score_tile<NTILES, NGROUPS, HI_ONLY>(S, pooled, b0, top, 0, nq, max_blocks, out, warp, lane);
     }
+}
+
+template <int NTILES, int NGROUPS, bool HI_ONLY>
+__global__ void __launch_bounds__(NGROUPS * 128)
+block_scores_v70_decode_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                               const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq,
+                               int64_t max_blocks, float* __restrict__ out) {
+    block_scores_v70_decode_body<NTILES, NGROUPS, HI_ONLY>(pooled, dead, q_idx, steps, nq, max_blocks, out);
+}
+
+template <int NTILES, int NGROUPS, bool HI_ONLY>
+__global__ void __launch_bounds__(NGROUPS * 128)
+block_scores_v70_slot_groups_kernel(QsaScoreGroups groups, const float* __restrict__ q_idx,
+                                    const int32_t* __restrict__ steps, int64_t max_blocks, float* __restrict__ out) {
+    const int g = blockIdx.y;
+    if (g >= groups.ng) return;
+    const int first = groups.first[g];
+    const int nq = groups.ntok[g];
+    block_scores_v70_decode_body<NTILES, NGROUPS, HI_ONLY>(
+        groups.pooled[g], groups.dead[g],
+        q_idx + (int64_t) first * IDX_HEADS * IDX_DIM,
+        steps + (int64_t) first * kStepCount,
+        nq, max_blocks, out + (int64_t) first * max_blocks);
 }
 
 // Prefill CTA: 256 threads = 2 query groups (16 queries each => QT=32 total!) x 4 heads, sharing ONE 32-block key
@@ -3126,6 +3149,45 @@ static bool qsa_block_scores_v70_decode(const float* pooled, const float* dead, 
     return true;
 }
 
+static bool qsa_block_scores_v70_slot_groups(const QsaScoreGroups& groups, const float* q_idx, const int32_t* steps,
+                                             int max_ntok, int64_t max_blocks, float* scores, cudaStream_t stream,
+                                             bool hi_only) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (max_ntok <= 8) {
+        if (hi_only) {
+            const unsigned gx = (unsigned) (400 / groups.ng > 80 ? 400 / groups.ng : 80);
+            constexpr int bytes = (int) sizeof(SelV70Smem<1, 1, true>);
+            block_scores_v70_slot_groups_kernel<1, 1, true><<<dim3(gx, (unsigned) groups.ng), 128, bytes, stream>>>(
+                groups, q_idx, steps, max_blocks, scores);
+        } else {
+            const unsigned gx = (unsigned) (320 / groups.ng > 80 ? 320 / groups.ng : 80);
+            constexpr int bytes = (int) sizeof(SelV70Smem<1, 1, false>);
+            block_scores_v70_slot_groups_kernel<1, 1, false><<<dim3(gx, (unsigned) groups.ng), 128, bytes, stream>>>(
+                groups, q_idx, steps, max_blocks, scores);
+        }
+    } else {
+        const unsigned gx = (unsigned) (160 / groups.ng > 80 ? 160 / groups.ng : 80);
+        if (hi_only) {
+            constexpr int bytes = (int) sizeof(SelV70Smem<2, 2, true>);
+            block_scores_v70_slot_groups_kernel<2, 2, true><<<dim3(gx, (unsigned) groups.ng), 256, bytes, stream>>>(
+                groups, q_idx, steps, max_blocks, scores);
+        } else {
+            static bool attr[64] = {};
+            constexpr int bytes = (int) sizeof(SelV70Smem<2, 2, false>);
+            if (!sel_v70_ensure_smem(block_scores_v70_slot_groups_kernel<2, 2, false>, bytes, attr, dev)) return false;
+            block_scores_v70_slot_groups_kernel<2, 2, false><<<dim3(gx, (unsigned) groups.ng), 256, bytes, stream>>>(
+                groups, q_idx, steps, max_blocks, scores);
+        }
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_block_scores_slot_groups (v70): %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
 static bool qsa_block_scores_v70_prefill(const float* pooled, const float* dead, const float* q_idx,
                                          const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t reach,
                                          float* scores, cudaStream_t stream, bool hi_only) {
@@ -3217,15 +3279,30 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
         std::exit(1);
     }
     if (groups.ng > kScoreMaxGroups || !scores_multi_on()) return false;
-    int max_ntok = 0;
-    for (int g = 0; g < groups.ng; ++g) {
-        if (groups.ntok[g] < 1 || groups.ntok[g] > MQ || !groups.pooled[g] || !groups.dead[g]) return false;
-        if (groups.ntok[g] > max_ntok) max_ntok = groups.ntok[g];
-    }
     static const bool rows_env = [] {
         const char* v = std::getenv("STRATA_QSA_ROWS");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
+    int max_ntok = 0;
+    for (int g = 0; g < groups.ng; ++g) {
+        if (groups.ntok[g] < 1 || !groups.pooled[g] || !groups.dead[g]) return false;
+        if (groups.ntok[g] > max_ntok) max_ntok = groups.ntok[g];
+    }
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    {
+        const int v70_min_nq = rows_env ? 3 : 2;
+        if (max_ntok >= v70_min_nq && max_ntok <= 16) {
+            const int v70 = scores_v70_mode_for(true);
+            if (v70 > 0) {
+                const bool hi_only = (v70 != 3);
+                if (qsa_block_scores_v70_slot_groups(groups, q_idx, steps, max_ntok, max_blocks, scores,
+                                                     (cudaStream_t) stream, hi_only))
+                    return true;
+            }
+        }
+    }
+#endif
+    if (max_ntok > MQ) return false;
     const dim3 grid(256u, (unsigned) groups.ng);
     const cudaStream_t st = (cudaStream_t) stream;
     if (rows_env && max_ntok <= 4) {

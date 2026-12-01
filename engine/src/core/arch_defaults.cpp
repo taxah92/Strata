@@ -247,7 +247,20 @@ std::vector<std::pair<std::string, std::string>> parallel_default_env(const char
 
 std::vector<std::pair<std::string, std::string>> parallel_default_env_cuda(bool linux_cuda, int batch_slots) {
     if (!linux_cuda || batch_slots < 2) return {};
-    return parallel_stack_table();
+    auto t = parallel_stack_table();
+    // PR 7.2: do not silently disable STRATA_PIPED_MTP / STRATA_PIPED_DF2 via auto-defaulted STRATA_BATCH_SELF_COMMIT=1.
+    const char* pm = std::getenv("STRATA_PIPED_MTP");
+    const char* pd = std::getenv("STRATA_PIPED_DF2");
+    const bool piped_draft = (pm != nullptr && pm[0] != '\0' && pm[0] != '0') ||
+                             (pd != nullptr && pd[0] != '\0' && pd[0] != '0');
+    if (piped_draft) {
+        std::vector<std::pair<std::string, std::string>> filtered;
+        filtered.reserve(t.size());
+        for (auto& kv : t)
+            if (kv.first != "STRATA_BATCH_SELF_COMMIT") filtered.push_back(std::move(kv));
+        t = std::move(filtered);
+    }
+    return t;
 }
 
 std::vector<std::string> apply_parallel_defaults_cuda(bool linux_cuda, int batch_slots) {

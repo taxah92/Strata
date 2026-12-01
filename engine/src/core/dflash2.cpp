@@ -65,6 +65,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     for (cudaEvent_t e : ev_ctx_) if (e) cudaEventDestroy(e);
     if (ev_a_) cudaEventDestroy(ev_a_);
     if (ev_b_) cudaEventDestroy(ev_b_);
+    if (ev_done_) cudaEventDestroy(ev_done_);
     free_ctx_batch();
 }
 
@@ -288,7 +289,9 @@ bool Dflash2Drafter::make_streams(std::string& err) {
         return false;
     }
     for (auto& e : ev_hs_) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
-    if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
+    if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) {
         err = "dflash2: events";
         return false;
     }
@@ -1242,12 +1245,26 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     } else
     if (cudaGraphLaunch(exec_[n_graph], cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     if (timing_) cudaEventRecord(ev_b_, cs_);
+    if (ev_done_) cudaEventRecord(ev_done_, cs_);
     (void) cudaStreamQuery(cs_);
     launch_t0_ = t0;
     launch_n_ = n_new;
     launch_pos0_ = pos0;
     launched_ = true;
     return true;
+}
+
+int Dflash2Drafter::draft_poll(int32_t* drafts, float* probs, std::string& err) {
+    if (!launched_) return 1;
+    const OnDevice on_device(device_);
+    const cudaError_t q = ev_done_ ? cudaEventQuery(ev_done_) : cudaStreamQuery(cs_);
+    if (q == cudaErrorNotReady) return 0;
+    if (q != cudaSuccess) {
+        launched_ = false;
+        err = std::string("dflash2 draft poll: ") + cudaGetErrorString(q);
+        return -1;
+    }
+    return draft_finish(drafts, probs, err) ? 1 : -1;
 }
 
 bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& err) {
