@@ -1233,12 +1233,13 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
-    // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here
+    // the per-layer commit's kernel choice (gdn_step_norm_multi below): gdn_step_commit_layers_kernel uses the same
+    // 4-block (32-col) state split and rounding order as STRATA_GDN_SPLIT=1, so batched commit works with GDN_SPLIT=1
+    // up to kVerifyLongT (12) without dropping the switch.
     static const bool per_layer = [] {
-        const char* sp = std::getenv("STRATA_GDN_SPLIT");
         const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
         const char* dbg = std::getenv("STRATA_DBG_GDN");
-        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+        return (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
     }();
     // n_max: the window's rows (kVerifyLongT with --lookup-max-t; both kernels loop over the kept rows, no per-row arrays)
     if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyLongT || n_keep == nullptr ||
@@ -1331,11 +1332,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
-    // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
-    // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
+    // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token);
+    // gdn_step_split_kernel and gdn_out_norm_kernel loop over n_tok without per-row arrays, so STRATA_GDN_SPLIT=1
+    // supports n_tok up to kVerifyLongT as well.
     static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
-        n_tok > (split ? kVerifyMaxT : kVerifyLongT)) {
+        n_tok > kVerifyLongT) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }
@@ -1344,7 +1346,10 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     if (split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) {
         const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
         if (t_out_begin >= n_tok) {   // no outputs (the commit): the state only
-            if (n_tok > kVerifyNarrowT)
+            if (n_tok > kVerifyMaxT)
+                gdn_step_split_kernel<false><<<grid, block, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+            else if (n_tok > kVerifyNarrowT)
                 gdn_state_replay_kernel<kVerifyMaxT><<<grid, block, 0, (cudaStream_t) stream>>>(
                     state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
             else
