@@ -1594,6 +1594,36 @@ struct MmapWriteGuard {
     ~MmapWriteGuard() { reset(); }
 };
 
+static void* mmap_shared_huge_aligned(int fd, size_t len, int prot) {
+    constexpr size_t kAlign = 2ull << 20;
+    const bool want_hp = [] {
+        if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) return false;
+        const char* v = std::getenv("STRATA_SHARED_ARENA_HUGEPAGE");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (!want_hp || len < kAlign) {
+        return ::mmap(nullptr, len, prot, MAP_SHARED, fd, 0);
+    }
+    void* raw = ::mmap(nullptr, len + kAlign, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        return ::mmap(nullptr, len, prot, MAP_SHARED, fd, 0);
+    }
+    const uintptr_t start = (uintptr_t) raw;
+    const uintptr_t aligned = (start + kAlign - 1) & ~(uintptr_t) (kAlign - 1);
+    if (aligned > start) ::munmap(raw, aligned - start);
+    const uintptr_t end = aligned + len, raw_end = start + len + kAlign;
+    if (raw_end > end) ::munmap((void*) end, raw_end - end);
+    void* mapped = ::mmap((void*) aligned, len, prot, MAP_SHARED | MAP_FIXED, fd, 0);
+    if (mapped == MAP_FAILED) {
+        ::munmap((void*) aligned, len);
+        return MAP_FAILED;
+    }
+#ifdef MADV_HUGEPAGE
+    (void) ::madvise(mapped, len, MADV_HUGEPAGE);
+#endif
+    return mapped;
+}
+
 struct MmapReadOwner {
     void* addr = nullptr;
     size_t len = 0;
@@ -1616,7 +1646,7 @@ bool write_fd_mmap(int fd, uint64_t cur_size, uint64_t total, uint64_t payload, 
         error = std::string("session file: cutting the descriptor to its size: ") + std::strerror(errno);
         return false;
     }
-    void* mapped = ::mmap(nullptr, (size_t) total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* mapped = mmap_shared_huge_aligned(fd, (size_t) total, PROT_READ | PROT_WRITE);
     if (mapped == MAP_FAILED) {
         st.error = errno_kind(errno);
         error = std::string("session file: mapping descriptor for write: ") + std::strerror(errno);
@@ -1686,7 +1716,7 @@ bool read_fd_mmap(int fd, uint64_t size, const SessionFileIdentity& id, SavedCon
                 (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
         return false;
     }
-    void* mapped = ::mmap(nullptr, (size_t) size, PROT_READ, MAP_SHARED, fd, 0);
+    void* mapped = mmap_shared_huge_aligned(fd, (size_t) size, PROT_READ);
     if (mapped == MAP_FAILED) {
         st.error = errno_kind(errno);
         error = std::string("session file: mapping descriptor for read: ") + std::strerror(errno);

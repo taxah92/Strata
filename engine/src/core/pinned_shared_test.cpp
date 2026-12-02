@@ -27,11 +27,18 @@ int main() {
             std::fprintf(stderr, "first shared arena failed: %s\n", first.note.c_str());
             fail = 1;
         } else {
+            if (((uintptr_t) first.data() & ((2ull << 20) - 1)) != 0) {
+                std::fprintf(stderr, "first shared arena data not 2 MiB aligned: %p\n", (void*) first.data());
+                fail = 1;
+            }
             first.data()[123] = 0x5a;
 
             strata::core::PinnedArena second(bytes, no_bounds, 0, path, pack_hash);
             if (!second.valid()) {
                 std::fprintf(stderr, "second shared arena failed: %s\n", second.note.c_str());
+                fail = 1;
+            } else if (((uintptr_t) second.data() & ((2ull << 20) - 1)) != 0) {
+                std::fprintf(stderr, "second shared arena data not 2 MiB aligned: %p\n", (void*) second.data());
                 fail = 1;
             } else if (second.data()[123] != 0x5a) {
                 std::fprintf(stderr, "shared mapping did not expose the same bytes\n");

@@ -61,7 +61,8 @@ namespace strata::core {
 
 namespace {
 
-constexpr uint64_t kSharedArenaHeaderBytes = 4096;
+constexpr uint64_t kSharedArenaHeaderBytes = 2ull << 20;
+constexpr uint32_t kSharedArenaVersion = 2;
 constexpr char kSharedArenaMagic[16] = "STRATA-ARENA-V1";
 
 struct SharedArenaHeader {
@@ -240,7 +241,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         if (empty) {
             SharedArenaHeader fresh{};
             std::memcpy(fresh.magic, kSharedArenaMagic, sizeof fresh.magic);
-            fresh.version = 1;
+            fresh.version = kSharedArenaVersion;
             fresh.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
             fresh.arena_bytes = bytes;
             fresh.pack_hash = shared_pack_hash;
@@ -253,7 +254,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         } else {
             // (an engine that arrives in the instant between another one's header fields and its magic never sees a
             // half header: the magic is written last)
-            if (std::memcmp(hdr->magic, kSharedArenaMagic, sizeof hdr->magic) != 0 || hdr->version != 1 ||
+            if (std::memcmp(hdr->magic, kSharedArenaMagic, sizeof hdr->magic) != 0 || hdr->version != kSharedArenaVersion ||
                 hdr->header_bytes != kSharedArenaHeaderBytes || hdr->arena_bytes != bytes) {
                 UnmapViewOfFile(view);
                 CloseHandle(h);
@@ -371,7 +372,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             }
             SharedArenaHeader hdr{};
             std::memcpy(hdr.magic, kSharedArenaMagic, sizeof hdr.magic);
-            hdr.version = 1;
+            hdr.version = kSharedArenaVersion;
             hdr.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
             hdr.arena_bytes = bytes;
             hdr.pack_hash = shared_pack_hash;
@@ -407,7 +408,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 // fills the arena itself, so nothing in the file is worth keeping: write the header as the creator would
                 std::memset(&hdr, 0, sizeof hdr);
                 std::memcpy(hdr.magic, kSharedArenaMagic, sizeof hdr.magic);
-                hdr.version = 1;
+                hdr.version = kSharedArenaVersion;
                 hdr.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
                 hdr.arena_bytes = bytes;
                 hdr.pack_hash = shared_pack_hash;
@@ -415,7 +416,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             }
             if (got_header != (ssize_t) sizeof hdr ||
                 std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 ||
-                hdr.version != 1 || hdr.header_bytes != kSharedArenaHeaderBytes || hdr.arena_bytes != bytes) {
+                hdr.version != kSharedArenaVersion || hdr.header_bytes != kSharedArenaHeaderBytes || hdr.arena_bytes != bytes) {
                 close(fd);
                 note = "shared arena " + shared_file + " has an incompatible or missing header";
                 return nullptr;
@@ -432,29 +433,37 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             }
         }
 
-        // tmpfs: take the pages now (ftruncate only sets the length).  With /dev/shm too small the load would die with a bus
-        // error part-way; here a full tmpfs is a plain error at start, for every engine that maps the file (pages already
-        // taken cost nothing), and the server then starts its replicas with private copies.  A file on a disk stays sparse.
+        const bool want_shared_hp = [] {
+            if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) return false;
+            const char* v = std::getenv("STRATA_SHARED_ARENA_HUGEPAGE");
+            return v == nullptr || v[0] != '0';
+        }();
+        bool is_tmpfs = false;
+        uint64_t tmpfs_need = 0;
 #ifdef __linux__
         {
             struct statfs sf{};
             if (fstatfs(fd, &sf) == 0 && (unsigned long) sf.f_type == 0x01021994ul) {
+                is_tmpfs = true;
                 // a memfd (or any tmpfs file not capped by a mount size) would take the RAM and then the OOM killer: check the
                 // free RAM and the cgroup's room for the pages that are not there yet before taking them
                 struct stat st2{};
                 const uint64_t have = fstat(fd, &st2) == 0 ? (uint64_t) st2.st_blocks * 512u : 0;
-                const uint64_t need = file_bytes > have ? file_bytes - have : 0;
-                if (need > 0) {
+                tmpfs_need = file_bytes > have ? file_bytes - have : 0;
+                if (tmpfs_need > 0) {
                     const uint64_t room = free_ram_room();
-                    if (room != ~uint64_t{0} && need + (2ull << 30) > room) {
+                    if (room != ~uint64_t{0} && tmpfs_need + (2ull << 30) > room) {
                         close(fd);
                         note = "not enough free RAM for the shared arena " + shared_file + ": it needs " +
-                               std::to_string((unsigned long long) (need >> 20)) + " MiB more and " +
+                               std::to_string((unsigned long long) (tmpfs_need >> 20)) + " MiB more and " +
                                std::to_string((unsigned long long) (room >> 20)) + " MiB are free (2 GiB are kept back)";
                         return nullptr;
                     }
                 }
-                if (!lock_shared || need > 0) {
+                // Note: calling posix_fallocate() BEFORE mmap+madvise(MADV_HUGEPAGE) pre-allocates 4 KB shmem pages
+                // under shmem_enabled=advise, preventing 2 MiB ShmemPmdMapped formation. Only use posix_fallocate here
+                // when shared huge pages are disabled.
+                if (!want_shared_hp && (!lock_shared || tmpfs_need > 0)) {
                     const int fe = posix_fallocate(fd, 0, (off_t) file_bytes);
                     if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
                         close(fd);
@@ -466,8 +475,51 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             }
         }
 #endif
-        void* map = mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        const int e = errno;
+        void* map = MAP_FAILED;
+        int e = 0;
+        if (want_shared_hp) {
+            // Reserve a 2 MiB-aligned VMA so (vaddr % 2M) == (pgoff % 2M) == 0, required by Linux for ShmemPmdMapped.
+            constexpr uint64_t kAlign = 2ull << 20;
+            const uint64_t padded = file_bytes + kAlign;
+            void* raw = mmap(nullptr, (size_t) padded, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw != MAP_FAILED) {
+                const uintptr_t start = (uintptr_t) raw;
+                const uintptr_t aligned = (start + kAlign - 1) & ~(uintptr_t) (kAlign - 1);
+                if (aligned > start) munmap(raw, aligned - start);
+                const uintptr_t end = aligned + file_bytes, raw_end = start + padded;
+                if (raw_end > end) munmap((void*) end, raw_end - end);
+                map = mmap((void*) aligned, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+                e = errno;
+                if (map == MAP_FAILED) munmap((void*) aligned, (size_t) file_bytes);
+            } else {
+                e = errno;
+            }
+        } else {
+            map = mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            e = errno;
+        }
+        bool shared_thp_ok = false;
+        if (map != MAP_FAILED && want_shared_hp) {
+#ifdef MADV_HUGEPAGE
+            if (madvise(map, (size_t) file_bytes, MADV_HUGEPAGE) == 0) {
+                shared_thp_ok = true;
+            }
+#endif
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+            if (is_tmpfs && (!lock_shared || tmpfs_need > 0)) {
+                if (madvise(map, (size_t) file_bytes, MADV_POPULATE_WRITE) != 0) {
+                    const int pe = errno;
+                    if (pe == ENOMEM || pe == ENOSPC || pe == EFAULT) {
+                        munmap(map, (size_t) file_bytes);
+                        close(fd);
+                        note = "not enough room for the shared arena " + shared_file + " (" +
+                               std::to_string((unsigned long long) (file_bytes >> 20)) + " MiB): " + std::strerror(pe);
+                        return nullptr;
+                    }
+                }
+            }
+#endif
+        }
         if (map != MAP_FAILED && lock_shared && lock_fd_out != nullptr) {
             *lock_fd_out = fd;
         } else {
@@ -480,7 +532,8 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         mapping_base = map;
         mapping_bytes = file_bytes;
         got = PageBacking::NormalPages;
-        note = "MAP_SHARED file " + shared_file + " (pack hash checked)";
+        note = "MAP_SHARED file " + shared_file + " (pack hash checked)" +
+               (shared_thp_ok ? "; 2 MiB THP shmem (MADV_HUGEPAGE)" : "");
         return (uint8_t*) map + kSharedArenaHeaderBytes;
     }
 
