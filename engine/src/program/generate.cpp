@@ -5215,10 +5215,20 @@ int main(int argc, char** argv) {
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
     }
-    // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
-    // kVerifyMaxT: the 12-token default of the 8-row build ended the engine on the first request.  Drop the table's switch, or (a user's own
-    // STRATA_GDN_SPLIT=1) clamp the lookup window; never exit.
-    if (o.lookup_max_t > (int) strata::kernels::kVerifyMaxT) {
+    // #6747 (updated Wave 2 Step 2): with batched GDN commit enabled (default on CUDA/HIP), gdn_commit_layers and
+    // gdn_step_split_kernel support up to kVerifyLongT (12) rows, so STRATA_GDN_SPLIT=1 coexists with --lookup-max-t 12.
+    // Keep the fallback guard only when batched GDN commit is explicitly disabled (or on Metal).
+#if defined(STRATA_GPU_METAL)
+    const bool gdn_commit_batched_on = false;
+#else
+    const bool gdn_commit_batched_on = [] {
+        const char* cb = std::getenv("STRATA_COMMIT_BATCH");
+        const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+        const char* dbg = std::getenv("STRATA_DBG_GDN");
+        return !(cb && cb[0] == '0') && !(cs && cs[0] == '0') && !(dbg && dbg[0] == '1');
+    }();
+#endif
+    if (!gdn_commit_batched_on && o.lookup_max_t > (int) strata::kernels::kVerifyMaxT) {
         const char* gs = std::getenv("STRATA_GDN_SPLIT");
         const auto fix = strata::core::gdn_split_window_fix(gs != nullptr && gs[0] == '1', strata::core::gdn_split_is_default(),
                                                            o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);

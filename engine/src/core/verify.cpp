@@ -3705,7 +3705,7 @@ bool Verifier::capture_commit(std::string& err) {
             } else if (!is_qsa_layer(g, l)) {
                 if (MT > kVerifyMaxT) {   // gdn_step_norm_multi takes kVerifyMaxT tokens; gdn_commit_layers takes more
                     err = "verify commit: windows past " + std::to_string(kVerifyMaxT) + " tokens (--lookup-max-t) need "
-                          "the batched GDN commit (unset STRATA_COMMIT_BATCH=0, STRATA_GDN_SPLIT, STRATA_GDN_COMMIT_SPLIT=0)";
+                          "the batched GDN commit (unset STRATA_COMMIT_BATCH=0, STRATA_GDN_COMMIT_SPLIT=0)";
                     ok = false;
                     break;
                 }
