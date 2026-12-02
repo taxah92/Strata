@@ -96,13 +96,19 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, bool with_rope = true);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// When `share_rope != nullptr`, every QSA state in `s` borrows its read-only RoPE cos/sin table on the same GPU
+/// (saving 256 MiB VRAM per batch slot per stage at 1M context).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const QsaState* share_rope = nullptr);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
-/// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
+/// rope kernels' registered angle table, #280) and releases any lazy VMM / host-KV ranges owned by its QSA states.
 void session_release(SessionState& s);
+/// Ensure every owned QSA layer in `s` has lazy VMM idx_pooled and lazy host-KV mapped for at least `cells` cells.
+bool session_ensure_capacity(const SessionState& s, const ModelGeometry& g, int64_t cells, std::string* err = nullptr);
+/// Synchronously trim a quiescent session's lazy VMM idx_pooled and lazy host-KV down to `keep_cells`.
+void session_trim_lazy(const SessionState& s, const ModelGeometry& g, int64_t keep_cells);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

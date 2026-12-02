@@ -13,12 +13,15 @@ namespace strata::core {
 /// A physical chunk: the driver's allocation handle (CUmemGenericAllocationHandle); 0 = none.
 using VmmChunk = unsigned long long;
 
-/// The current device supports it and the entry points resolved.
+/// The current device (or `dev`) supports it and the entry points resolved.
 bool vmm_available();
-/// The chunk size (0 when not available).
+bool vmm_available_on(int dev);
+/// The chunk size on the current device (or `dev`; 0 when not available).
 uint64_t vmm_granularity();
-/// A new physical chunk on the current device (0: out of memory), and its release.
+uint64_t vmm_granularity_on(int dev);
+/// A new physical chunk on the current device (or `dev`; 0: out of memory), and its release.
 VmmChunk vmm_chunk_new();
+VmmChunk vmm_chunk_new_on(int dev);
 void vmm_chunk_free(VmmChunk h);
 
 class VmmRange {
@@ -33,6 +36,8 @@ public:
     /// Unmaps and frees every chunk, then the addresses.
     void release();
     uint8_t* base() const { return (uint8_t*) (uintptr_t) base_; }
+    int device() const { return dev_; }
+    uint64_t granularity() const { return gran_; }
     int64_t chunks() const { return (int64_t) h_.size(); }
     bool mapped(int64_t i) const { return i >= 0 && i < chunks() && h_[(std::size_t) i] != 0; }
     int64_t mapped_count() const;
@@ -49,6 +54,8 @@ private:
     /// chunk counts as mapped without access.
     bool commit_run(int64_t lo, int64_t hi);
     unsigned long long base_ = 0;
+    int dev_ = -1;
+    uint64_t gran_ = 0;
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
 };
 
@@ -63,7 +70,7 @@ template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take
             continue;
         }
         VmmChunk h = take();
-        if (h == 0) h = vmm_chunk_new();
+        if (h == 0) h = dev_ >= 0 ? vmm_chunk_new_on(dev_) : vmm_chunk_new();
         if (h == 0 || !map_one(i, h)) {
             if (h != 0) vmm_chunk_free(h);
             if (run >= 0) commit_run(run, i);

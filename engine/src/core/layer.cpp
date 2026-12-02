@@ -34,6 +34,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -44,8 +45,10 @@
 #include <limits>
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <memory>
+#include <mutex>
 #include <vector>
 namespace strata::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
@@ -728,6 +731,465 @@ uint64_t qsa_kv_elastic_full_bytes() {
     for (const auto& p : g_pools) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
     return n;
 }
+
+// ---- PR 7.3: Shared VMM idx_pooled pool + lazy chunked host KV (STRATA_SLOT_LAZY_KV) ----
+namespace {
+struct ScopedCudaDev {
+    int prev = -1;
+    bool switched = false;
+    explicit ScopedCudaDev(int target) {
+        if (target >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != target) {
+            if (cudaSetDevice(target) == cudaSuccess) switched = true;
+        }
+    }
+    ~ScopedCudaDev() {
+        if (switched && prev >= 0) (void) cudaSetDevice(prev);
+    }
+};
+
+struct DevIdxPool {
+    std::vector<strata::core::VmmChunk> free_chunks;
+    int64_t target_chunks = 0;
+    int64_t mapped_chunks = 0;
+    int64_t overflow_chunks = 0;
+};
+
+struct IdxVmmEntry {
+    strata::core::VmmRange range;
+    int64_t max_rows = 0;
+    int64_t idx_dim = 0;
+    int64_t idx_block = 4;
+    int64_t mapped_chunks = 0;
+    std::atomic<int64_t> mapped_cells{0};
+    bool in_grow = false;
+    bool alive = true;
+};
+
+struct LazyHostEntry {
+    uint8_t* base = nullptr;
+    uint64_t total_bytes = 0;
+    uint64_t page_size_os = 4096;
+    int n_arr = 0;
+    uint64_t arr_off[4]{};
+    uint64_t per_block[4]{};
+    int64_t total_blocks = 0;
+    int64_t chunk_blocks = 0;
+    int64_t kv_page_size = 4;
+    int64_t mapped_chunks = 0;
+    uint64_t pinned_bytes = 0;
+    std::atomic<int64_t> mapped_cells{0};
+    bool alive = true;
+};
+
+bool g_slot_lazy_kv = false;
+int64_t g_slot_lazy_host_chunk_cells = 65536;
+std::mutex g_lazy_mu;
+DevIdxPool g_dev_idx_pools[16]{};
+std::vector<std::unique_ptr<IdxVmmEntry>> g_idx_vmm;
+std::vector<std::unique_ptr<LazyHostEntry>> g_host_lazy;
+std::function<void(int, int64_t)> g_lazy_reclaim_cb;
+int64_t g_lazy_idx_grows = 0, g_lazy_idx_trims = 0;
+int64_t g_lazy_host_grows = 0, g_lazy_host_trims = 0;
+
+uint64_t align_up_u64(uint64_t n, uint64_t a) { return a > 0 ? ((n + a - 1) / a * a) : n; }
+
+int64_t idx_cells_for_chunks(const IdxVmmEntry& e, int64_t chunks) {
+    if (chunks <= 0) return 0;
+    const uint64_t gran = e.range.granularity();
+    const int64_t rows = (int64_t) (((uint64_t) chunks * gran) / ((uint64_t) e.idx_dim * sizeof(float)));
+    if (rows >= e.max_rows) return e.max_rows * e.idx_block;
+    if (rows <= 2) return 0;
+    return (rows - 1) * e.idx_block - 1;
+}
+
+int64_t idx_chunks_for_cells(const IdxVmmEntry& e, int64_t cells) {
+    if (cells <= 0) return 0;
+    const int64_t rows = std::min<int64_t>(e.max_rows, cells / e.idx_block + 2);
+    const uint64_t bytes = (uint64_t) rows * (uint64_t) e.idx_dim * sizeof(float);
+    const uint64_t gran = e.range.granularity();
+    return std::min<int64_t>(e.range.chunks(), (int64_t) ((bytes + gran - 1) / gran));
+}
+
+bool host_uva_supported() {
+#if defined(_WIN32) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    int dev = -1, uva = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void) cudaGetLastError(); return false; }
+    if (cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return uva != 0;
+#endif
+}
+
+bool idx_lazy_active_for(int64_t pooled_rows) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    (void) pooled_rows;
+    return false;
+#else
+    return g_slot_lazy_kv && !g_kv_elastic && pooled_rows > 2 && strata::core::vmm_available();
+#endif
+}
+}  // namespace
+
+void qsa_set_slot_lazy_kv(bool enabled, int64_t host_chunk_cells) {
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    g_slot_lazy_kv = enabled;
+    if (host_chunk_cells > 0) g_slot_lazy_host_chunk_cells = host_chunk_cells;
+}
+bool qsa_slot_lazy_kv() { return g_slot_lazy_kv; }
+int64_t qsa_slot_lazy_host_chunk_cells() { return g_slot_lazy_host_chunk_cells; }
+
+uint64_t qsa_idx_pool_bytes(const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi, int64_t pool_tokens) {
+    if (pool_tokens <= 0 || g.n_qsa_layers() <= 0) return 0;
+    const uint64_t gran = strata::core::vmm_granularity();
+    if (gran == 0) return 0;
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_n = std::max<int64_t>(layer_hi / I - layer_lo / I, 1);
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t rows = pool_tokens / s.idx_block + 2;
+    const uint64_t per_layer = align_up_u64((uint64_t) rows * (uint64_t) s.idx_dim * sizeof(float), gran);
+    return (uint64_t) q_n * per_layer;
+}
+
+uint64_t qsa_idx_pool_prealloc(const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi, int64_t pool_tokens) {
+    if (!g_slot_lazy_kv || pool_tokens <= 0 || g.n_qsa_layers() <= 0) return 0;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
+    if (!strata::core::vmm_available_on(dev)) return 0;
+    const uint64_t gran = strata::core::vmm_granularity_on(dev);
+    const uint64_t want_bytes = qsa_idx_pool_bytes(g, layer_lo, layer_hi, pool_tokens);
+    const int64_t want_chunks = (int64_t) (want_bytes / gran);
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    DevIdxPool& pool = g_dev_idx_pools[dev];
+    const int64_t have = pool.mapped_chunks + (int64_t) pool.free_chunks.size();
+    pool.target_chunks = std::max<int64_t>(pool.target_chunks, want_chunks);
+    for (int64_t i = have; i < want_chunks; ++i) {
+        const strata::core::VmmChunk h = strata::core::vmm_chunk_new_on(dev);
+        if (h == 0) break;
+        pool.free_chunks.push_back(h);
+    }
+    return (uint64_t) (pool.mapped_chunks + (int64_t) pool.free_chunks.size()) * gran;
+}
+
+void qsa_idx_pool_clear_spare() {
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    for (int d = 0; d < 16; ++d) {
+        DevIdxPool& pool = g_dev_idx_pools[d];
+        for (const strata::core::VmmChunk h : pool.free_chunks) strata::core::vmm_chunk_free(h);
+        pool.free_chunks.clear();
+        pool.target_chunks = pool.mapped_chunks;
+        pool.overflow_chunks = 0;
+    }
+}
+
+void qsa_set_lazy_reclaim_cb(std::function<void(int, int64_t)> cb) {
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    g_lazy_reclaim_cb = std::move(cb);
+}
+
+bool qsa_state_ensure(const QsaState& st, const ModelGeometry& g, int64_t cells, std::string* err) {
+    if (cells <= 0 || (st.idx_vmm < 0 && st.host_lazy < 0)) return true;
+    // ---- 1. Lazy VMM idx_pooled ----
+    if (st.idx_vmm >= 0) {
+        IdxVmmEntry* e = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_lazy_mu);
+            if ((size_t) st.idx_vmm < g_idx_vmm.size()) e = g_idx_vmm[(size_t) st.idx_vmm].get();
+        }
+        if (e != nullptr && e->alive && cells > e->mapped_cells.load(std::memory_order_acquire)) {
+            const int64_t want = idx_chunks_for_cells(*e, cells);
+            int dev = e->range.device();
+            std::function<void(int, int64_t)> reclaim;
+            int64_t missing = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_lazy_mu);
+                if (want > e->mapped_chunks && dev >= 0 && dev < 16) {
+                    const int64_t need = want - e->mapped_chunks;
+                    const int64_t avail = (int64_t) g_dev_idx_pools[dev].free_chunks.size();
+                    if (avail < need && g_lazy_reclaim_cb) {
+                        missing = need - avail;
+                        reclaim = g_lazy_reclaim_cb;
+                        e->in_grow = true;
+                    }
+                }
+            }
+            if (reclaim) {
+                reclaim(dev, missing);
+            }
+            std::lock_guard<std::mutex> lk(g_lazy_mu);
+            e->in_grow = false;
+            if (!e->alive) return true;
+            const int64_t cur = e->mapped_chunks;
+            if (want > cur) {
+                ScopedCudaDev sd(dev);
+                DevIdxPool& pool = g_dev_idx_pools[dev];
+                int64_t fresh = 0;
+                auto take = [&]() -> strata::core::VmmChunk {
+                    if (!pool.free_chunks.empty()) {
+                        const strata::core::VmmChunk h = pool.free_chunks.back();
+                        pool.free_chunks.pop_back();
+                        return h;
+                    }
+                    ++fresh;
+                    return 0;   // VmmRange::map_range allocates fresh chunk via vmm_chunk_new_on(dev_)
+                };
+                if (!e->range.map_range(cur, want, take)) {
+                    // Count only actually mapped chunks (in case map_range failed mid-way)
+                    const int64_t now = e->range.mapped_count();
+                    const int64_t added = now - cur;
+                    if (added > 0) {
+                        pool.mapped_chunks += added;
+                        if (fresh > 0) pool.overflow_chunks += std::min<int64_t>(fresh, added);
+                        e->mapped_chunks = now;
+                        e->mapped_cells.store(idx_cells_for_chunks(*e, now), std::memory_order_release);
+                    }
+                    if (err) *err = "lazy idx_pooled: out of VRAM mapping VMM chunks";
+                    return false;
+                }
+                const uint64_t gran = e->range.granularity();
+                const cudaError_t me = cudaMemset(e->range.base() + (uint64_t) cur * gran, 0,
+                                                  (size_t) ((uint64_t) (want - cur) * gran));
+                const cudaError_t se = me == cudaSuccess ? cudaStreamSynchronize(nullptr) : me;
+                if (se != cudaSuccess) {
+                    if (err) *err = std::string("lazy idx_pooled: memset failed: ") + cudaGetErrorString(se);
+                    return false;
+                }
+                const int64_t delta = want - cur;
+                pool.mapped_chunks += delta;
+                pool.overflow_chunks += fresh;
+                e->mapped_chunks = want;
+                e->mapped_cells.store(idx_cells_for_chunks(*e, want), std::memory_order_release);
+                ++g_lazy_idx_grows;
+            } else {
+                e->mapped_cells.store(idx_cells_for_chunks(*e, cur), std::memory_order_release);
+            }
+        }
+    }
+    // ---- 2. Lazy chunked host KV ----
+    if (st.host_lazy >= 0) {
+#if !defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        LazyHostEntry* h = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_lazy_mu);
+            if ((size_t) st.host_lazy < g_host_lazy.size()) h = g_host_lazy[(size_t) st.host_lazy].get();
+        }
+        if (h != nullptr && h->alive && cells > h->mapped_cells.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(g_lazy_mu);
+            if (!h->alive) return true;
+            const int64_t want_blocks = std::min<int64_t>(h->total_blocks, (cells + h->kv_page_size - 1) / h->kv_page_size);
+            const int64_t want_chunks = h->chunk_blocks > 0 ? (want_blocks + h->chunk_blocks - 1) / h->chunk_blocks : 0;
+            for (int64_t c = h->mapped_chunks; c < want_chunks; ++c) {
+                const int64_t b0 = c * h->chunk_blocks;
+                const int64_t b1 = std::min<int64_t>(h->total_blocks, b0 + h->chunk_blocks);
+                int reg_ok = 0;
+                uint64_t chunk_pinned = 0;
+                for (int a = 0; a < h->n_arr; ++a) {
+                    uint8_t* ptr = h->base + h->arr_off[a] + (uint64_t) b0 * h->per_block[a];
+                    const size_t len = (size_t) align_up_u64((uint64_t) (b1 - b0) * h->per_block[a], h->page_size_os);
+                    if (mprotect(ptr, len, PROT_READ | PROT_WRITE) != 0) {
+                        if (err) *err = "lazy host KV: mprotect failed";
+                        goto rollback_chunk;
+                    }
+                    const cudaError_t re = cudaHostRegister(ptr, len, cudaHostRegisterPortable | cudaHostRegisterMapped);
+                    if (re != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        (void) madvise(ptr, len, MADV_DONTNEED);
+                        (void) mprotect(ptr, len, PROT_NONE);
+                        if (err) *err = std::string("lazy host KV: cudaHostRegister failed: ") + cudaGetErrorString(re);
+                        goto rollback_chunk;
+                    }
+                    void* dp = nullptr;
+                    if (cudaHostGetDevicePointer(&dp, ptr, 0) != cudaSuccess || dp != ptr) {
+                        (void) cudaGetLastError();
+                        (void) cudaHostUnregister(ptr);
+                        (void) madvise(ptr, len, MADV_DONTNEED);
+                        (void) mprotect(ptr, len, PROT_NONE);
+                        if (err) *err = "lazy host KV: non-UVA device pointer alias";
+                        goto rollback_chunk;
+                    }
+                    chunk_pinned += (uint64_t) len;
+                    ++reg_ok;
+                }
+                h->mapped_chunks = c + 1;
+                h->pinned_bytes += chunk_pinned;
+                g_kv_host_bytes += chunk_pinned;
+                ++g_lazy_host_grows;
+                continue;
+            rollback_chunk:
+                for (int a = reg_ok - 1; a >= 0; --a) {
+                    uint8_t* ptr = h->base + h->arr_off[a] + (uint64_t) b0 * h->per_block[a];
+                    const size_t len = (size_t) align_up_u64((uint64_t) (b1 - b0) * h->per_block[a], h->page_size_os);
+                    (void) cudaHostUnregister(ptr);
+                    (void) madvise(ptr, len, MADV_DONTNEED);
+                    (void) mprotect(ptr, len, PROT_NONE);
+                }
+                h->mapped_cells.store(std::min<int64_t>(h->total_blocks, h->mapped_chunks * h->chunk_blocks) * h->kv_page_size,
+                                      std::memory_order_release);
+                return false;
+            }
+            const int64_t covered_blocks = std::min<int64_t>(h->total_blocks, h->mapped_chunks * h->chunk_blocks);
+            h->mapped_cells.store(covered_blocks * h->kv_page_size, std::memory_order_release);
+        }
+#endif
+    }
+    (void) g;
+    return true;
+}
+
+void qsa_state_trim_lazy(const QsaState& st, const ModelGeometry& g, int64_t keep_cells) {
+    (void) g;
+    if (st.idx_vmm < 0 && st.host_lazy < 0) return;
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    if (st.idx_vmm >= 0 && (size_t) st.idx_vmm < g_idx_vmm.size()) {
+        IdxVmmEntry* e = g_idx_vmm[(size_t) st.idx_vmm].get();
+        if (e != nullptr && e->alive && !e->in_grow) {
+            const int64_t keep = idx_chunks_for_cells(*e, keep_cells);
+            if (keep < e->mapped_chunks) {
+                const int dev = e->range.device();
+                DevIdxPool& pool = g_dev_idx_pools[dev];
+                int64_t freed = 0;
+                for (int64_t c = e->mapped_chunks - 1; c >= keep; --c) {
+                    const strata::core::VmmChunk h = e->range.unmap(c);
+                    if (h == 0) continue;
+                    ++freed;
+                    if (pool.overflow_chunks > 0) {
+                        strata::core::vmm_chunk_free(h);
+                        --pool.overflow_chunks;
+                    } else {
+                        pool.free_chunks.push_back(h);
+                    }
+                }
+                pool.mapped_chunks -= freed;
+                e->mapped_chunks = keep;
+                e->mapped_cells.store(idx_cells_for_chunks(*e, keep), std::memory_order_release);
+                if (freed > 0) ++g_lazy_idx_trims;
+            }
+        }
+    }
+#if !defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (st.host_lazy >= 0 && (size_t) st.host_lazy < g_host_lazy.size()) {
+        LazyHostEntry* h = g_host_lazy[(size_t) st.host_lazy].get();
+        if (h != nullptr && h->alive) {
+            const int64_t keep_blocks = keep_cells <= 0 ? 0
+                : std::min<int64_t>(h->total_blocks, (keep_cells + h->kv_page_size - 1) / h->kv_page_size);
+            const int64_t keep_chunks = h->chunk_blocks > 0 ? (keep_blocks + h->chunk_blocks - 1) / h->chunk_blocks : 0;
+            if (keep_chunks < h->mapped_chunks) {
+                for (int64_t c = h->mapped_chunks - 1; c >= keep_chunks; --c) {
+                    const int64_t b0 = c * h->chunk_blocks;
+                    const int64_t b1 = std::min<int64_t>(h->total_blocks, b0 + h->chunk_blocks);
+                    for (int a = 0; a < h->n_arr; ++a) {
+                        uint8_t* ptr = h->base + h->arr_off[a] + (uint64_t) b0 * h->per_block[a];
+                        const size_t len = (size_t) align_up_u64((uint64_t) (b1 - b0) * h->per_block[a], h->page_size_os);
+                        (void) cudaHostUnregister(ptr);
+                        (void) madvise(ptr, len, MADV_DONTNEED);
+                        (void) mprotect(ptr, len, PROT_NONE);
+                        h->pinned_bytes = h->pinned_bytes >= (uint64_t) len ? h->pinned_bytes - (uint64_t) len : 0;
+                        g_kv_host_bytes = g_kv_host_bytes >= (uint64_t) len ? g_kv_host_bytes - (uint64_t) len : 0;
+                    }
+                }
+                h->mapped_chunks = keep_chunks;
+                const int64_t covered_blocks = std::min<int64_t>(h->total_blocks, h->mapped_chunks * h->chunk_blocks);
+                h->mapped_cells.store(covered_blocks * h->kv_page_size, std::memory_order_release);
+                ++g_lazy_host_trims;
+            }
+        }
+    }
+#endif
+}
+
+void qsa_state_release_lazy(QsaState& st) {
+    if (st.idx_vmm < 0 && st.host_lazy < 0) return;
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    if (st.idx_vmm >= 0 && (size_t) st.idx_vmm < g_idx_vmm.size()) {
+        IdxVmmEntry* e = g_idx_vmm[(size_t) st.idx_vmm].get();
+        if (e != nullptr && e->alive) {
+            const int dev = e->range.device();
+            if (dev >= 0 && dev < 16) {
+                DevIdxPool& pool = g_dev_idx_pools[dev];
+                for (int64_t c = e->mapped_chunks - 1; c >= 0; --c) {
+                    const strata::core::VmmChunk h = e->range.unmap(c);
+                    if (h == 0) continue;
+                    --pool.mapped_chunks;
+                    if (pool.overflow_chunks > 0) {
+                        strata::core::vmm_chunk_free(h);
+                        --pool.overflow_chunks;
+                    } else {
+                        pool.free_chunks.push_back(h);
+                    }
+                }
+            }
+            e->range.release();
+            e->mapped_chunks = 0;
+            e->mapped_cells.store(0, std::memory_order_release);
+            e->alive = false;
+        }
+        st.idx_vmm = -1;
+        st.idx_pooled = nullptr;
+        st.idx_pooled_allocation = nullptr;
+        st.idx_pooled_allocation_bytes = 0;
+    }
+#if !defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (st.host_lazy >= 0 && (size_t) st.host_lazy < g_host_lazy.size()) {
+        LazyHostEntry* h = g_host_lazy[(size_t) st.host_lazy].get();
+        if (h != nullptr && h->alive) {
+            for (int64_t c = h->mapped_chunks - 1; c >= 0; --c) {
+                const int64_t b0 = c * h->chunk_blocks;
+                const int64_t b1 = std::min<int64_t>(h->total_blocks, b0 + h->chunk_blocks);
+                for (int a = 0; a < h->n_arr; ++a) {
+                    uint8_t* ptr = h->base + h->arr_off[a] + (uint64_t) b0 * h->per_block[a];
+                    const size_t len = (size_t) align_up_u64((uint64_t) (b1 - b0) * h->per_block[a], h->page_size_os);
+                    (void) cudaHostUnregister(ptr);
+                    h->pinned_bytes = h->pinned_bytes >= (uint64_t) len ? h->pinned_bytes - (uint64_t) len : 0;
+                    g_kv_host_bytes = g_kv_host_bytes >= (uint64_t) len ? g_kv_host_bytes - (uint64_t) len : 0;
+                }
+            }
+            if (h->base != nullptr) munmap(h->base, (size_t) h->total_bytes);
+            h->base = nullptr;
+            h->mapped_chunks = 0;
+            h->mapped_cells.store(0, std::memory_order_release);
+            h->alive = false;
+        }
+        st.host_lazy = -1;
+        st.host = strata::kernels::KvHostPools{};
+        st.host_cpu_base = nullptr;
+        st.host_device_base = nullptr;
+        st.host_allocation_bytes = 0;
+    }
+#endif
+}
+
+LazyKvStats qsa_lazy_kv_stats() {
+    std::lock_guard<std::mutex> lk(g_lazy_mu);
+    LazyKvStats s;
+    for (const auto& up : g_idx_vmm) {
+        if (!up || !up->alive) continue;
+        const uint64_t gran = up->range.granularity();
+        s.idx_vmm_reserved_bytes += (uint64_t) up->range.chunks() * gran;
+        s.idx_vmm_mapped_bytes += (uint64_t) up->mapped_chunks * gran;
+    }
+    for (int d = 0; d < 16; ++d) {
+        const DevIdxPool& pool = g_dev_idx_pools[d];
+        if (pool.mapped_chunks == 0 && pool.free_chunks.empty()) continue;
+        const uint64_t gran = strata::core::vmm_granularity_on(d);
+        s.idx_pool_free_bytes += (uint64_t) pool.free_chunks.size() * gran;
+        s.idx_pool_total_bytes += (uint64_t) (pool.mapped_chunks + (int64_t) pool.free_chunks.size()) * gran;
+    }
+    for (const auto& up : g_host_lazy) {
+        if (!up || !up->alive) continue;
+        s.host_reserved_bytes += up->total_bytes;
+        s.host_pinned_bytes += up->pinned_bytes;
+    }
+    s.idx_grows = g_lazy_idx_grows;
+    s.idx_trims = g_lazy_idx_trims;
+    s.host_grows = g_lazy_host_grows;
+    s.host_trims = g_lazy_host_trims;
+    return s;
+}
 namespace {
 
 /// How one state holds its K/V: `mode` as in QsaState::kv_mode, `slots` VRAM pages of `pages` logical ones.
@@ -796,7 +1258,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
+    if (!idx_lazy_active_for(p.pooled_rows))
+        n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                         // pooled (VMM range when lazy)
     n += 16;                                                                   // block_pos
     if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
@@ -894,10 +1357,31 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
-    const uint64_t idx_pooled_begin = c.used;
-    st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
-    st.idx_pooled_allocation = st.idx_pooled;
-    st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
+    st.idx_vmm = -1;
+    st.host_lazy = -1;
+    if (idx_lazy_active_for(p.pooled_rows)) {
+        const uint64_t idx_bytes = (uint64_t) p.pooled_rows * (uint64_t) s.idx_dim * sizeof(float);
+        auto entry = std::make_unique<IdxVmmEntry>();
+        if (!entry->range.reserve(idx_bytes)) {
+            std::fprintf(stderr, "strata: lazy idx_pooled could not reserve %.2f MiB of VMM address space\n",
+                         (double) idx_bytes / 1048576.0);
+            return 0;
+        }
+        entry->max_rows = p.pooled_rows;
+        entry->idx_dim = s.idx_dim;
+        entry->idx_block = s.idx_block;
+        st.idx_pooled = (float*) entry->range.base();
+        st.idx_pooled_allocation = st.idx_pooled;
+        st.idx_pooled_allocation_bytes = (size_t) idx_bytes;
+        std::lock_guard<std::mutex> lk(g_lazy_mu);
+        st.idx_vmm = (int32_t) g_idx_vmm.size();
+        g_idx_vmm.push_back(std::move(entry));
+    } else {
+        const uint64_t idx_pooled_begin = c.used;
+        st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+        st.idx_pooled_allocation = st.idx_pooled;
+        st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
+    }
     st.idx_block_pos = c.take<int32_t>(1);
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
@@ -923,39 +1407,115 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
     if (p.mode != 0) {
-        const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
-        const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
-        uint8_t* h = nullptr;
-        uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes)) == nullptr ||
-            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
-            // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
-            if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
-                                 "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
-                                 "or run without --kv-resident\n", (double) bytes / 1073741824.0,
-                                 (double) g_kv_host_bytes / 1073741824.0);
-            return 0;
-        }
-        g_kv_host_bytes += bytes;
-        st.host_cpu_base = h;
-        st.host_device_base = d;
-        st.host_allocation_bytes = (size_t) bytes;
-        Cursor hc{d};
-        if (st.kv_hybrid) {
-            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
-        } else if (st.kv_q4) {
-            st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
-            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
-        } else if (st.kv_int8) {
-            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-            st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-        } else {
-            st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
-            st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+#if !defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (g_slot_lazy_kv && host_uva_supported()) {
+            const uint64_t ps = (uint64_t) std::max<long>(sysconf(_SC_PAGESIZE), 4096L);
+            const uint64_t slot_rows = (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
+            const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+            auto he = std::make_unique<LazyHostEntry>();
+            he->page_size_os = ps;
+            he->total_blocks = pages;
+            he->kv_page_size = s.page_size;
+            if (st.kv_hybrid) {
+                he->n_arr = 3;
+                he->per_block[0] = slot_rows * (uint64_t) s.head_dim;
+                he->per_block[1] = slot_rows * scale_row;
+                he->per_block[2] = slot_rows * q4_row;
+            } else if (st.kv_q4) {
+                he->n_arr = 2;
+                he->per_block[0] = slot_rows * q4_row;
+                he->per_block[1] = slot_rows * q4_row;
+            } else if (st.kv_int8) {
+                he->n_arr = 4;
+                he->per_block[0] = slot_rows * (uint64_t) s.head_dim;
+                he->per_block[1] = slot_rows * (uint64_t) s.head_dim;
+                he->per_block[2] = slot_rows * scale_row;
+                he->per_block[3] = slot_rows * scale_row;
+            } else {
+                he->n_arr = 2;
+                he->per_block[0] = slot_rows * (uint64_t) s.head_dim * 2;
+                he->per_block[1] = slot_rows * (uint64_t) s.head_dim * 2;
+            }
+            // Choose chunk_blocks so every array's chunk byte size is a whole multiple of OS page size.
+            uint64_t min_blk = he->per_block[0];
+            for (int a = 1; a < he->n_arr; ++a) min_blk = std::min(min_blk, he->per_block[a]);
+            const int64_t align_blocks = (int64_t) std::max<uint64_t>(1, (ps + min_blk - 1) / min_blk);
+            int64_t want_cb = (g_slot_lazy_host_chunk_cells + s.page_size - 1) / s.page_size;
+            want_cb = ((want_cb + align_blocks - 1) / align_blocks) * align_blocks;
+            if (want_cb <= 0) want_cb = align_blocks;
+            he->chunk_blocks = std::min<int64_t>(pages, want_cb);
+            uint64_t off = 0;
+            for (int a = 0; a < he->n_arr; ++a) {
+                he->arr_off[a] = off;
+                off += align_up_u64((uint64_t) pages * he->per_block[a], ps);
+            }
+            he->total_bytes = off;
+            void* m = mmap(nullptr, (size_t) he->total_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m == MAP_FAILED) {
+                qsa_state_release_lazy(st);
+                return 0;
+            }
+            he->base = (uint8_t*) m;
+            st.host_cpu_base = he->base;
+            st.host_device_base = he->base;
+            st.host_allocation_bytes = (size_t) he->total_bytes;
+            st.host.chunk_blocks = he->chunk_blocks;
+            if (st.kv_hybrid) {
+                st.host.k_q = (int8_t*) (he->base + he->arr_off[0]);
+                st.host.k_scale = (uint16_t*) (he->base + he->arr_off[1]);
+                st.host.v_q4 = he->base + he->arr_off[2];
+            } else if (st.kv_q4) {
+                st.host.k_q4 = he->base + he->arr_off[0];
+                st.host.v_q4 = he->base + he->arr_off[1];
+            } else if (st.kv_int8) {
+                st.host.k_q = (int8_t*) (he->base + he->arr_off[0]);
+                st.host.v_q = (int8_t*) (he->base + he->arr_off[1]);
+                st.host.k_scale = (uint16_t*) (he->base + he->arr_off[2]);
+                st.host.v_scale = (uint16_t*) (he->base + he->arr_off[3]);
+            } else {
+                st.host.k_pool = (uint16_t*) (he->base + he->arr_off[0]);
+                st.host.v_pool = (uint16_t*) (he->base + he->arr_off[1]);
+            }
+            std::lock_guard<std::mutex> lk(g_lazy_mu);
+            st.host_lazy = (int32_t) g_host_lazy.size();
+            g_host_lazy.push_back(std::move(he));
+        } else
+#endif
+        {
+            const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
+            const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
+            uint8_t* h = nullptr;
+            uint8_t* d = nullptr;
+            if ((h = kv_host_alloc(bytes)) == nullptr ||
+                cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+                if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
+                                     "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
+                                     "or run without --kv-resident\n", (double) bytes / 1073741824.0,
+                                     (double) g_kv_host_bytes / 1073741824.0);
+                qsa_state_release_lazy(st);
+                return 0;
+            }
+            g_kv_host_bytes += bytes;
+            st.host_cpu_base = h;
+            st.host_device_base = d;
+            st.host_allocation_bytes = (size_t) bytes;
+            Cursor hc{d};
+            if (st.kv_hybrid) {
+                st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
+                st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+                st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+            } else if (st.kv_q4) {
+                st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
+                st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+            } else if (st.kv_int8) {
+                st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
+                st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
+                st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+                st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+            } else {
+                st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
+                st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+            }
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
@@ -1015,7 +1575,20 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    if (st.idx_vmm >= 0) {
+        size_t mapped_bytes = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_lazy_mu);
+            if ((size_t) st.idx_vmm < g_idx_vmm.size() && g_idx_vmm[(size_t) st.idx_vmm] &&
+                g_idx_vmm[(size_t) st.idx_vmm]->alive) {
+                const auto& e = *g_idx_vmm[(size_t) st.idx_vmm];
+                mapped_bytes = (size_t) ((uint64_t) e.mapped_chunks * e.range.granularity());
+            }
+        }
+        if (mapped_bytes > 0) cudaMemsetAsync(st.idx_pooled, 0, mapped_bytes, cs);
+    } else {
+        cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    }
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

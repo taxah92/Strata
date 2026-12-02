@@ -3035,6 +3035,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // the cells the drafter's window can still reach
     const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
     if (r0 >= n) return true;
+    if (!core::qsa_state_ensure(st, g, cell0 + n + 64, &err)) return false;
     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +
     // mixed_h, K and V (KV each), the token id
     // E-9: the drafter's Q8_0 matrices through FP16 GEMMs (Gemm::native: dequantize + cuBLAS / hipBLAS), our own code
@@ -4222,6 +4223,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
+    if (!core::session_ensure_capacity(ss, g, pos0 + n + 64, &err)) return false;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
@@ -5466,7 +5468,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         static int32_t* ids16 = nullptr;
                         static double shared = 0, cells = 0;
                         static long long queries = 0, same = 0, sel_queries = 0;
-                        const int64_t rows = st.idx_pooled_rows;
+                        const int64_t rows = std::min<int64_t>(st.idx_pooled_rows, (p0 + T) / s.idx_block + 2);
                         if (pooled16 == nullptr &&
                             (cudaMalloc((void**) &pooled16, (size_t) rows * s.idx_dim * 4) != cudaSuccess ||
                              cudaMalloc((void**) &dead16, (size_t) s.idx_dim * 4) != cudaSuccess ||
@@ -8443,6 +8445,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return (size_t) depth < sg.stage_ss.size() && sg.stage_ss[(size_t) depth] != nullptr ? sg.stage_ss[(size_t) depth] : m.ss;
     };
     core::SessionState* ssp = ss_of(0);
+    for (size_t i = 0; i < segs.size(); ++i)
+        if (!core::session_ensure_capacity(*ss_of(i), g, segs[i].pos0 + segs[i].n + 64, &err)) return false;
     const bool multi = segs.size() > 1;
     int64_t n = 0;                       // all the prompts' tokens
     for (const Seg& sg : segs) n += sg.n;

@@ -1033,6 +1033,7 @@ struct Options {
     bool batch_groups_set = false;    ///< --batch-groups was given (a number or auto): no default then
     bool batch_groups_auto = false;   ///< --batch-groups auto (#417 stage 1): one group per stage of a layer split, if it divides --batch
     bool batch_mtp = false;      ///< --batch-mtp / STRATA_BATCH_MTP=1 (opt-in): one MTP proposal per batch slot
+    int64_t slot_kv_pool_tokens = 0; ///< PR 7.3: --slot-kv-pool-tokens N (shared VMM idx_pooled budget in tokens; 0 = max_context)
     std::string spec_oracle;
     int spec_corrupt = 0;
     /// Benchmarks and A/B checks (eddoursul's fork, F19): the run emits this continuation (token ids) instead of
@@ -1397,6 +1398,8 @@ void usage() {
                  "                       window (STRATA_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
                  "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
                  "  --batch-groups G     --batch with a layer split: the slots in G groups pipelined through the GPUs\n"
+                 "  --slot-kv-pool-tokens N  --batch (PR 7.3, CUDA VMM): shared idx_pooled pool budget in tokens across\n"
+                 "                       main + batch slots (default: --max-context); STRATA_SLOT_LAZY_KV=0 disables\n"
                  "  --pipeline-windows N --serve with a layer split on two GPUs (on by default for 2+ stages on AMD gfx12;\n"
                  "                       STRATA_PIPELINE_AUTO=0 or N=0 turns it off): one conversation's verify windows\n"
                  "                       with the GPUs overlapped - 1 = the prompt's short reads, 2 = decode as well\n"
@@ -4138,6 +4141,7 @@ int main(int argc, char** argv) {
             else o.batch_groups = std::atoi(bgv);
         }
         else if (a == "--batch-mtp") o.batch_mtp = true;
+        else if (a == "--slot-kv-pool-tokens") o.slot_kv_pool_tokens = std::atoll(next("--slot-kv-pool-tokens"));
         else if (a == "--spec-oracle") o.spec_oracle = next("--spec-oracle");
         else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(next("--spec-corrupt"));
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
@@ -7879,6 +7883,8 @@ int main(int argc, char** argv) {
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
+    bool slot_lazy_kv = false;
+    int64_t slot_kv_pool_tokens = 0;
     {
         const strata::core::OnDevice on0(primary_device);   // STRATA_PRIMARY_DEVICE (upstream: a literal 0)
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
@@ -7901,6 +7907,29 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
+        // PR 7.3: shared VMM idx_pooled pool + lazy chunked host KV + shared RoPE for batch slots.
+        // Default ON on CUDA when --batch >= 2 (or --slot-kv-pool-tokens > 0 / STRATA_SLOT_LAZY_KV=1); kill-switch =0.
+        {
+            const char* ev = std::getenv("STRATA_SLOT_LAZY_KV");
+            const bool env_off = ev != nullptr && ev[0] == '0';
+            const bool env_on = ev != nullptr && ev[0] != '\0' && ev[0] != '0';
+            const bool wanted = !env_off && (o.batch >= 2 || o.slot_kv_pool_tokens > 0 || env_on);
+            slot_lazy_kv = wanted && !strata::core::qsa_kv_elastic() && strata::core::vmm_available();
+            if (slot_lazy_kv) {
+                int64_t chunk_cells = 65536;
+                if (const char* ce = std::getenv("STRATA_SLOT_KV_CHUNK_CELLS"); ce != nullptr && std::atoll(ce) > 0)
+                    chunk_cells = std::atoll(ce);
+                strata::core::qsa_set_slot_lazy_kv(true, chunk_cells);
+                slot_kv_pool_tokens = o.slot_kv_pool_tokens > 0
+                    ? std::min<int64_t>(o.slot_kv_pool_tokens, o.max_context * (int64_t) std::max(1, o.batch + 1))
+                    : o.max_context;
+                const uint64_t pb0 = strata::core::qsa_idx_pool_prealloc(g, 0, hi0, slot_kv_pool_tokens);
+                std::fprintf(stderr, "strata generate: lazy slot KV on (shared VMM idx_pooled pool %lld tokens = %.2f GiB "
+                                     "on CUDA%d, host KV chunks %lld cells; STRATA_SLOT_LAZY_KV=0 disables)\n",
+                             (long long) slot_kv_pool_tokens, (double) pb0 / 1073741824.0, primary_device,
+                             (long long) strata::core::qsa_slot_lazy_host_chunk_cells());
+            }
+        }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
@@ -7911,9 +7940,10 @@ int main(int argc, char** argv) {
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM\n",
+                                 "%.2f GiB of pinned RAM%s\n",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0,
+                         slot_lazy_kv ? " (lazy chunks)" : "");
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -7936,6 +7966,11 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
         const strata::core::OnDevice on(st.dev);
+        if (slot_lazy_kv) {
+            const uint64_t pbs = strata::core::qsa_idx_pool_prealloc(g, st.lb, st.le, slot_kv_pool_tokens);
+            std::fprintf(stderr, "strata generate: lazy slot KV: CUDA%d shared VMM idx_pooled pool %.2f GiB\n",
+                         st.dev, (double) pbs / 1073741824.0);
+        }
         void* sbuf_s = nullptr;
         if (cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
             strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
@@ -8266,17 +8301,21 @@ int main(int argc, char** argv) {
         }
         uint64_t bytes0 = 0;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
-            const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+            const int dev = k == 0 ? primary_device : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            const strata::core::SessionState& main_k = k == 0 ? ss : stages[k - 1]->ss;
+            const strata::core::QsaState* rope_src = (slot_lazy_kv && g.n_qsa_layers() > 0)
+                ? &main_k.qsa_states[main_k.qsa_primary()] : nullptr;
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, rope_src == nullptr);
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, rope_src) == 0) {
                     cudaGetLastError();
+                    strata::core::session_release(*u);
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
@@ -8292,13 +8331,23 @@ int main(int argc, char** argv) {
             cudaDeviceSynchronize();
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
-                         (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
+            std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each%s); %.2f GiB free\n",
+                         (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0,
+                         rope_src != nullptr ? ", shared RoPE + lazy idx/KV" : "",
+                         (double) fb / 1073741824.0);
         }
-        for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
+        auto release_excess = [&](size_t keep_n) {
+            for (auto& v : bslot_ss) {
+                for (size_t idx = keep_n; idx < v.size(); ++idx)
+                    if (v[idx]) strata::core::session_release(*v[idx]);
+                if (v.size() > keep_n) v.resize(keep_n);
+            }
+        };
+        release_excess((size_t) fit);   // the same count on every stage
         if (fit < 2) {
             std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
+            release_excess(0);
             bslot_ss.clear();
             o.batch = 0;
         } else {
@@ -8306,7 +8355,7 @@ int main(int argc, char** argv) {
             if (n < fit) {
                 std::fprintf(stderr, "strata generate: WARNING: --batch: %d slot sessions fit, and a batch window holds "
                                      "at most %d rows, so %d slots\n", fit, (int) strata::kernels::kVerifyMaxT, n);
-                for (auto& v : bslot_ss) v.resize((size_t) n);
+                release_excess((size_t) n);
                 fit = n;
             }
             o.batch = fit;
@@ -17747,6 +17796,16 @@ int main(int argc, char** argv) {
                     return false;
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
+            if (slot_lazy_kv) {
+                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
+                    strata::core::session_trim_lazy(*bslot_ss[k][(size_t) b], g, upto + 64);
+                }
+                if (batch_mtp && !batch_df2 && (size_t) b < slot_mtp.size()) {
+                    const strata::core::OnDevice on_mtp(mtp.device());
+                    strata::core::qsa_state_trim_lazy(slot_mtp[(size_t) b]->kv_state(), draft_geometry, upto + 64);
+                }
+            }
             return true;
         };
         // slot b's sessions -> the main ones (the reverse of copy_to_slot): a request that continues the
@@ -17830,6 +17889,20 @@ int main(int argc, char** argv) {
                     return false;
                 mtp.set_prompt_len(upto);
             }
+            if (slot_lazy_kv) {
+                {
+                    const strata::core::OnDevice on0(primary_device);
+                    strata::core::session_trim_lazy(ss, g, upto + 64);
+                }
+                for (auto& st : stages) {
+                    const strata::core::OnDevice on(st->dev);
+                    strata::core::session_trim_lazy(st->ss, g, upto + 64);
+                }
+                if (batch_mtp && !batch_df2) {
+                    const strata::core::OnDevice on_mtp(mtp.device());
+                    strata::core::qsa_state_trim_lazy(mtp.kv_state(), draft_geometry, upto + 64);
+                }
+            }
             return true;
         };
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
@@ -17906,6 +17979,51 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        // PR 7.3: on-demand reclaim for the shared VMM idx_pooled pool when spare chunks run out.
+        struct LazyReclaimGuard {
+            ~LazyReclaimGuard() { strata::core::qsa_set_lazy_reclaim_cb(nullptr); }
+        } lazy_reclaim_guard;
+        if (slot_lazy_kv) {
+            strata::core::qsa_set_lazy_reclaim_cb([&](int /*dev*/, int64_t /*missing*/) {
+                // 1. Trim idle main_ss if it holds no valid live conversation and is not reading a prompt.
+                if (!in_prompt_read && !live_ok) {
+                    {
+                        const strata::core::OnDevice on0(primary_device);
+                        cudaDeviceSynchronize();
+                        strata::core::session_trim_lazy(ss, g, 0);
+                    }
+                    for (auto& st : stages) {
+                        const strata::core::OnDevice on(st->dev);
+                        cudaDeviceSynchronize();
+                        strata::core::session_trim_lazy(st->ss, g, 0);
+                    }
+                }
+                // 2. Trim any inactive batch slots when no batch window is active.
+                if (!batch_on()) {
+                    for (int b = 0; b < (int) bs.size(); ++b) {
+                        BSlot& sl = bs[(size_t) b];
+                        if (sl.active) continue;
+                        if (sl.cached) {
+                            park_slot(b);
+                            sl.cached = false;
+                            sl.partial = false;
+                            sl.ids.clear();
+                            sl.checks.clear();
+                        }
+                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                            const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
+                            cudaDeviceSynchronize();
+                            strata::core::session_trim_lazy(*bslot_ss[k][(size_t) b], g, 0);
+                        }
+                        if (batch_mtp && !batch_df2 && (size_t) b < slot_mtp.size()) {
+                            const strata::core::OnDevice on_mtp(mtp.device());
+                            cudaDeviceSynchronize();
+                            strata::core::qsa_state_trim_lazy(slot_mtp[(size_t) b]->kv_state(), draft_geometry, 0);
+                        }
+                    }
+                }
+            });
+        }
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -21367,10 +21485,19 @@ int main(int argc, char** argv) {
             if (resume == 0) {
                 strata::core::session_zero(ss, g, nullptr, main_cs);
                 cudaStreamSynchronize(main_stream);
+                if (slot_lazy_kv) strata::core::session_trim_lazy(ss, g, 0);
                 for (auto& st : stages) {
                     const strata::core::OnDevice on(st->dev);
                     strata::core::session_zero(st->ss, g, nullptr, (void*) st->stream);
                     cudaStreamSynchronize(st->stream);
+                    if (slot_lazy_kv) strata::core::session_trim_lazy(st->ss, g, 0);
+                }
+                if (slot_lazy_kv && use_mtp && !use_df2) {
+                    std::string me;
+                    if (mtp.idle(me)) {
+                        const strata::core::OnDevice on_mtp(mtp.device());
+                        strata::core::qsa_state_trim_lazy(mtp.kv_state(), draft_geometry, 0);
+                    }
                 }
                 checks.clear();
             } else if (!from_live) {
@@ -22132,9 +22259,10 @@ int main(int argc, char** argv) {
                     for (const CoReq* c : used) {
                         park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                            const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
                             strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
                             cudaDeviceSynchronize();
+                            if (slot_lazy_kv) strata::core::session_trim_lazy(*bslot_ss[k][(size_t) c->slot], g, 0);
                         }
                         bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
                     }

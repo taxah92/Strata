@@ -277,6 +277,7 @@ MtpDrafter::~MtpDrafter() {
     }
     if (owns_weights_ && experts_) cudaFree(experts_);
     if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
+    qsa_state_release_lazy(st_);
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
@@ -1892,6 +1893,7 @@ bool MtpDrafter::draft_alt_branch(int32_t alt_tok, int64_t cell0, int max_steps,
     const int64_t room = st_.max_cells - cell0;
     const int steps = std::min<int>({max_steps, 2, (int) std::max<int64_t>(0, room)});
     if (steps <= 0) return true;
+    if (!qsa_state_ensure(st_, *g_, cell0 + steps + 64, &err)) return false;
     for (int s = 0; s < steps; ++s) {
         if (!capture_alt_branch(s, err)) return false;
     }
@@ -1938,6 +1940,7 @@ bool MtpDrafter::draft_alt_branch(int32_t alt_tok, int64_t cell0, int max_steps,
 void MtpDrafter::kv_restore(int64_t upto) {
     const OnDevice on_device(device_);
     if (st_.kv_mode != 2 || upto <= 0) return;
+    (void) qsa_state_ensure(st_, *g_, upto);
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
@@ -2010,6 +2013,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
+    if (n > 0 && !qsa_state_ensure(st_, *g_, cell0 + n + 64, &err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
@@ -2168,6 +2172,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (!mtp_catchup_all()) T = a + 1;
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
     const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
+    if (!qsa_state_ensure(st_, *g_, p + std::max(T, a + max_steps + 1) + 64, &err)) return false;
     const bool use_zero_d2h = !cp && !force_on_ && !g_mp.on && mtp_zero_d2h_on() && max_steps > 0 &&
                               max_t_ <= 9 && (!chain_rule_ || cost_policy_ != nullptr);
     if (use_zero_d2h) {
@@ -2481,6 +2486,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (round_exec_[T] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
     for (int j = 1; j < n_out; ++j)
         if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    if (!qsa_state_ensure(st_, *g_, p + std::max(T, a + max_t_) + 64, &err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     auto put = [&](int row, int64_t cell) {
@@ -3132,6 +3138,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             const int idx = order[(size_t) (base + i)];
             const BatchSlotDraft& it = items[idx];
             states_acc[i] = &it.slot->kv_state_rw();
+            if (!qsa_state_ensure(*states_acc[i], *g_, it.pos0 + it.keep + 64, &err)) return false;
             if (it.keep == 2) {
                 cu_items[n_cu] = idx;
                 states_cu[n_cu] = states_acc[i];
