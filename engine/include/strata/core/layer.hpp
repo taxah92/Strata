@@ -240,6 +240,10 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+    /// PR 7.3: lazy VMM idx_pooled handle (index in layer.cpp's registry; -1 = carved from arena).
+    int32_t idx_vmm = -1;
+    /// PR 7.3: lazy chunked host KV handle (index in layer.cpp's registry; -1 = eager host allocation).
+    int32_t host_lazy = -1;
     strata::kernels::KvHostPools host;
     // The device aliases in `host` are not necessarily CPU addresses.  These
     // bounds identify the allocation from which those aliases were carved.
@@ -314,6 +318,36 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+// ---- PR 7.3: Shared VMM idx_pooled pool + lazy chunked host KV (STRATA_SLOT_LAZY_KV) ----
+struct LazyKvStats {
+    uint64_t idx_vmm_reserved_bytes = 0;
+    uint64_t idx_vmm_mapped_bytes = 0;
+    uint64_t idx_pool_free_bytes = 0;
+    uint64_t idx_pool_total_bytes = 0;
+    uint64_t host_reserved_bytes = 0;
+    uint64_t host_pinned_bytes = 0;
+    int64_t idx_grows = 0, idx_trims = 0;
+    int64_t host_grows = 0, host_trims = 0;
+};
+/// Enable/disable lazy VMM idx_pooled and lazy chunked host KV for subsequent qsa_state_bytes/qsa_state_init calls.
+void qsa_set_slot_lazy_kv(bool enabled, int64_t host_chunk_cells = 0);
+bool qsa_slot_lazy_kv();
+int64_t qsa_slot_lazy_host_chunk_cells();
+/// Physical bytes the shared VMM idx_pooled pool takes on a stage [layer_lo, layer_hi) for `pool_tokens` tokens.
+uint64_t qsa_idx_pool_bytes(const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi, int64_t pool_tokens);
+/// Pre-allocate physical VmmChunks for the current device's shared idx_pooled pool before ExpertCache sizes itself.
+uint64_t qsa_idx_pool_prealloc(const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi, int64_t pool_tokens);
+/// Release all spare pooled chunks across devices (tests / teardown).
+void qsa_idx_pool_clear_spare();
+/// Optional reclaim callback invoked when a device's shared idx_pooled pool runs out of spare chunks.
+void qsa_set_lazy_reclaim_cb(std::function<void(int, int64_t)> cb);
+/// Ensure lazy VMM idx_pooled and lazy host KV of `st` are mapped for at least `cells` cells (lock-free fast path).
+bool qsa_state_ensure(const QsaState& st, const ModelGeometry& g, int64_t cells, std::string* err = nullptr);
+/// Synchronously trim a quiescent QsaState's lazy idx_pooled and lazy host KV down to `keep_cells` (0 = unmap all).
+void qsa_state_trim_lazy(const QsaState& st, const ModelGeometry& g, int64_t keep_cells);
+/// Release lazy VMM / lazy host KV resources owned by `st` (session teardown / init rollback).
+void qsa_state_release_lazy(QsaState& st);
+LazyKvStats qsa_lazy_kv_stats();
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

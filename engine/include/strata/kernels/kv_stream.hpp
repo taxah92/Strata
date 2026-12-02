@@ -38,6 +38,9 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
+    /// PR 7.3: when > 0, each array in this host copy is registered in independent chunks of `chunk_blocks` blocks
+    /// (contiguous UVA pointers; cudaMemcpyAsync splits at multiples of `chunk_blocks`). 0 = single allocation.
+    int64_t chunk_blocks = 0;
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
 
@@ -54,11 +57,13 @@ enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3 };
 inline KvHostPools kv_hybrid_k_half(const KvHostPools& h) {
     KvHostPools r;
     r.k_q = h.k_q; r.v_q = h.k_q; r.k_scale = h.k_scale; r.v_scale = h.k_scale;
+    r.chunk_blocks = h.chunk_blocks;
     return r;
 }
 inline KvHostPools kv_hybrid_v_half(const KvHostPools& h) {
     KvHostPools r;
     r.k_q4 = h.v_q4; r.v_q4 = h.v_q4;
+    r.chunk_blocks = h.chunk_blocks;
     return r;
 }
 

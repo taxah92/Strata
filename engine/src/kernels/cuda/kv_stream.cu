@@ -577,8 +577,11 @@ void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void*
 void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                      int64_t n_slots, const QsaShapes& s, void* stream) {
     const Runs r = runs_of(slots, host, fmt, s);
+    const int64_t cb = host.chunk_blocks;
     for (int64_t b = b0; b < b1;) {
-        const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
+        const int64_t sl = b % n_slots;
+        int64_t run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
+        if (cb > 0) run = std::min<int64_t>(run, cb - (b % cb)); // never span two cudaHostRegister chunks
         for (int a = 0; a < r.n; ++a)
             if (cudaMemcpyAsync(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a], (size_t) (run * r.len[a]),
                                 cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
@@ -591,20 +594,30 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
                         const QsaShapes& s, void* stream) {
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
-    for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
-                            (cudaStream_t) stream) != cudaSuccess)
-            check("stage");
+    const int64_t cb = host.chunk_blocks;
+    for (int64_t b = 0; b < n_blocks;) {
+        const int64_t run = cb > 0 ? std::min<int64_t>(n_blocks - b, cb - (b % cb)) : (n_blocks - b);
+        for (int a = 0; a < r.n; ++a)
+            if (cudaMemcpyAsync(r.dst[a] + b * r.len[a], r.src[a] + b * r.len[a], (size_t) (run * r.len[a]),
+                                cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+                check("stage");
+        b += run;
+    }
 }
 
 void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                         const QsaShapes& s, void* stream) {
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
-    for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
-                            cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
-            check("unstage");
+    const int64_t cb = host.chunk_blocks;
+    for (int64_t b = b0; b < b1;) {
+        const int64_t run = cb > 0 ? std::min<int64_t>(b1 - b, cb - (b % cb)) : (b1 - b);
+        for (int a = 0; a < r.n; ++a)
+            if (cudaMemcpyAsync((void*) (r.src[a] + b * r.len[a]), r.dst[a] + b * r.len[a], (size_t) (run * r.len[a]),
+                                cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+                check("unstage");
+        b += run;
+    }
 }
 
 KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
