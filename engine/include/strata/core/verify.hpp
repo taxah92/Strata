@@ -338,6 +338,9 @@ public:
     /// again and reads the buffers where they are now (the output head came back at another address).  Refuses (false)
     /// while a prelaunched window is pending.  `dropped`: how many graphs were destroyed.
     bool drop_window_graphs(int& dropped, std::string& err);
+    /// Wave 2 Step 3 (STRATA_VERIFY_CVEC_FUSE=0 kill-switch): drop cached window/batch graphs whenever
+    /// cvec_enabled() toggles between requests so normal (on=0) graphs omit cvec_kernel completely.
+    bool sync_cvec_graphs(std::string& err);
 
     // ---- PIPELINED WINDOWS (--pipeline-windows, a layer split on two GPUs).  One conversation's windows with the
     // stages overlapped: stage 0 runs window K+1 while stage 1 still runs window K.  The same window as `run`, driven
@@ -480,6 +483,8 @@ private:
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
+    bool cvec_graph_init_ = false;
+    bool cvec_graph_on_ = false;
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
