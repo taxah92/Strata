@@ -1722,6 +1722,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
     }
 
+    // Wave 2 Step 3 (STRATA_VERIFY_CVEC_FUSE=0 kill-switch): specialize captured graphs for cvec_enabled().
+    // When off (normal requests), skip cvec_kernel completely and keep pending=true on all layers (0 overhead,
+    // identical to cvec unloaded); when on (/esp), capture with cvec_kernel. sync_cvec_graphs() invalidates
+    // cached graphs transparently whenever cvec_set_enabled() toggles between requests.
+    static const bool verify_cvec_fuse_env = [] {
+        const char* e = std::getenv("STRATA_VERIFY_CVEC_FUSE");
+        return e == nullptr || e[0] != '0';
+    }();
+    const bool cv_active = cvec().loaded() && (!verify_cvec_fuse_env || cvec_enabled());
+    auto cvec_layer_on = [&](int64_t l) -> bool { return cv_active && cvec().covers(l); };
+
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
@@ -1738,7 +1749,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
-        bool pending = l > 0 && !cvec().covers(l - 1);
+        bool pending = l > 0 && !cvec_layer_on(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
                 if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
@@ -2967,7 +2978,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return e && e[0] == '1';
     }();
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
-                              !cvec().covers(g.n_layers - 1);
+                              !cvec_layer_on(g.n_layers - 1);
     auto post = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
@@ -3173,9 +3184,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!fuse_head_gr) {
                 if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
                 else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-                if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+                if (cvec_layer_on(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
             }
-        } else if (cvec().covers(l)) {
+        } else if (cvec_layer_on(l)) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
         return true;
@@ -3226,7 +3237,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
+                a.R = Rt(t); a.R_out = Rt(t); a.apply = fuse_head_gr;
+                if (fuse_head_gr) { a.bo_prev = bo_ + t * N; a.inj_prev = inj2_ + t * HC; }
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
@@ -3444,6 +3456,7 @@ void Verifier::refresh_ar() {
 }
 
 bool Verifier::capture(int T, std::string& err) {
+    if (!sync_cvec_graphs(err)) return false;
     const auto cap_t0 = std::chrono::steady_clock::now();
     cudaGraphExec_t& exec_t = tree_active_
         ? (ar_off_ ? tree_exec_nr_[sel_long_][T] : tree_exec_[sel_long_][T])
@@ -3909,6 +3922,7 @@ bool Verifier::chain_overlap() const {
 }
 
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+    if (!sync_cvec_graphs(err)) return false;
     const OnDevice on_device(device_);
     prelaunched_ = 0;
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
@@ -3976,6 +3990,7 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
+    if (!sync_cvec_graphs(err)) return false;
     const bool measure = spec_measure_;
     // Clear this borrow and propagated stage borrows on every exit.
     struct ProposalBorrow {
@@ -4893,6 +4908,7 @@ bool Verifier::tree_supported() const {
 
 bool Verifier::run_tree(int T, const int32_t* tokens, const int32_t* parent, int64_t pos0, PoolMultiFn pool, void* user,
                         int32_t* out, std::string& err) {
+    if (!sync_cvec_graphs(err)) return false;
     if (!tree_supported()) { err = "verify tree: not supported in this configuration"; return false; }
     if (T < 2 || T > strata::kernels::kTreeMaxNodes || T > max_t_) { err = "verify tree: T out of range"; return false; }
     if (!strata::kernels::build_tree_verify_meta(parent, T, *h_tree_)) {
@@ -5142,6 +5158,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 }
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
+    if (!sync_cvec_graphs(err)) return false;
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -5457,6 +5474,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
 
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  std::string& err) {
+    if (!sync_cvec_graphs(err)) return false;
     const OnDevice on_device(device_);
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
@@ -5551,7 +5569,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         err = "verify: synchronizing before dropping the window graphs failed";
         return false;
     }
-    for (int s = 0; s < 2; ++s)
+    for (int s = 0; s < 2; ++s) {
         for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
                 if (*e != nullptr) {
@@ -5561,6 +5579,34 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                 }
             launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
         }
+        for (int t = 0; t <= strata::kernels::kVerifyMaxT; ++t) {
+            for (cudaGraphExec_t* e : {&tree_exec_[s][t], &tree_exec_nr_[s][t]})
+                if (*e != nullptr) {
+                    (void) cudaGraphExecDestroy(*e);
+                    *e = nullptr;
+                    ++dropped;
+                }
+        }
+    }
+    return true;
+}
+
+bool Verifier::sync_cvec_graphs(std::string& err) {
+    static const bool verify_cvec_fuse_env = [] {
+        const char* e = std::getenv("STRATA_VERIFY_CVEC_FUSE");
+        return e == nullptr || e[0] != '0';
+    }();
+    if (!verify_cvec_fuse_env || !strata::kernels::cvec().loaded()) return true;
+    const bool want = strata::kernels::cvec_enabled();
+    if (cvec_graph_init_ && want == cvec_graph_on_) return true;
+    if (cvec_graph_init_) {
+        int dropped = 0;
+        if (!drop_window_graphs(dropped, err)) return false;
+        for (auto& kv : exec_bm_) if (kv.second != nullptr) (void) cudaGraphExecDestroy(kv.second);
+        exec_bm_.clear();
+    }
+    cvec_graph_on_ = want;
+    cvec_graph_init_ = true;
     return true;
 }
 
@@ -5838,6 +5884,7 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
+    if (!sync_cvec_graphs(err)) return false;
 #if defined(STRATA_GPU_METAL)
     // each row runs in its slot's state and commits there (a one-token window); nothing is left for commit_slots
     if (S < 1 || S > (int) strata::kernels::kVerifyMaxT) { err = "verify: batch window size out of range"; return false; }
@@ -6366,6 +6413,7 @@ void Verifier::diag_pipelined(std::FILE* f, const char* name) const {
 }
 
 bool Verifier::capture_all(std::string& err) {
+    if (!sync_cvec_graphs(err)) return false;
     const OnDevice on_device(device_);
     if (g_ == nullptr) { err = "verify: capture_all before init"; return false; }
     if (remote_opt_ != nullptr) { err = "verify: pipelined windows do not serve --remote-expert-opt"; return false; }
@@ -6431,6 +6479,7 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 }
 
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+    if (!sync_cvec_graphs(err)) return false;
     const OnDevice on_device(device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
