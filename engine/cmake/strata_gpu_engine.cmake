@@ -105,6 +105,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/q6k_volta_tc.cu
                           src/kernels/cuda/iq4nl_volta_tc.cu
                           src/kernels/cuda/moe_volta_v70.cu
+                          src/kernels/cuda/mtp_volta_v70.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
@@ -602,6 +603,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(mtp_zero_d2h_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME mtp_zero_d2h_parity COMMAND mtp_zero_d2h_parity)
     set_tests_properties(mtp_zero_d2h_parity PROPERTIES TIMEOUT 180)
+    add_executable(mtp_volta_v70_parity src/kernels/mtp_volta_v70_parity.cpp)
+    target_include_directories(mtp_volta_v70_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(mtp_volta_v70_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME mtp_volta_v70_parity COMMAND mtp_volta_v70_parity)
+    set_tests_properties(mtp_volta_v70_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     add_executable(verify_tree_parity src/kernels/verify_tree_parity.cpp)
     target_include_directories(verify_tree_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(verify_tree_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
