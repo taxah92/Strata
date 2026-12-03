@@ -35,6 +35,9 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#include "strata/kernels/mtp_volta_v70.hpp"
+#endif
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 
@@ -630,7 +633,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         top_scratch_ = b.take<uint8_t>(strata::kernels::row_top_prob_scratch_bytes((int) T));
         dummy_inj_ = b.take<float>(HC);
-        topk_scratch_ = b.take<uint8_t>(strata::kernels::mtp_topk_prob_select_scratch_bytes((int) T));
+        uint64_t topk_sb = strata::kernels::mtp_topk_prob_select_scratch_bytes((int) T);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        topk_sb = std::max(topk_sb, strata::kernels::mtp_dhead_q4_topk_v70_scratch_bytes());
+#endif
+        topk_scratch_ = b.take<uint8_t>(topk_sb);
         zstate_ = b.take<strata::kernels::MtpZeroD2hState>(1);
     };
     Bump count;
@@ -1262,6 +1269,10 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         }
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (!(T == 1 && wt_fc_embedding == GGML_Q4_0 && mtp_v70_enabled() &&
+              mtp_q4_gemv_v70(wp_fc_embedding, xq_, e2_, (int) N, (int) N, cs)))
+#endif
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
         g_mp.stamp(1, cs);
         if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
@@ -1295,8 +1306,14 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         g_mp.stamp(3, cs);
         // ---- attention: K/V into the layer's own cache
         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (!(T == 1 && wt_k_proj == GGML_Q4_0 && wt_v_proj == GGML_Q4_0 && mtp_v70_enabled() &&
+              mtp_q4_gemv_dual_v70(wp_k_proj, kcur_, (int) (NKV * HD), wp_v_proj, vcur_, (int) (NKV * HD), xq_, (int) N, cs)))
+#endif
+        {
+            native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+            native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        }
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
         // (every row is independent; the rope keeps its per-token positions). STRATA_NO_BATCH_KV_STEP=1 appends per token.
         static const bool no_batch_kv = [] {
@@ -1374,6 +1391,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
     const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);   // #783 PR-f
     try {
         // ---- dense attention over every cell
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (!(T == 1 && wt_q_proj == GGML_Q4_0 && mtp_v70_enabled() &&
+              mtp_q4_gemv_v70(wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), cs)))
+#endif
         native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         // all T tokens' q rows at once (the rows of token t sit at pos[t * NH ..], so row r reads pos[r])
         if (fuse_nr) {
@@ -1565,6 +1586,18 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (T == 1 && sub && dhead_type_ == GGML_Q4_0 && !coupled_rec_ && !top2_env() &&
+            fused_select_j >= 0 && mtp_fused_select_on() && mtp_v70_enabled() &&
+            mtp_dhead_q4_topk_v70(dhead_, xq_, (int) N, (int) nv, dvocab_,
+                                  R_, HC * N, row_ + 1, Rin_, tok_, out_ids_, probs_,
+                                  m_out_, m_prob_, m_top4_ids_, m_top4_probs_,
+                                  fused_select_j, topk_scratch_, cs)) {
+            g_mp.stamp(14, cs);
+            g_mp.stamp(15, cs);
+            return true;
+        }
+#endif
         if (!sub && head_->weights() == nullptr && head_->bitplane() != nullptr) {
             vhead_bitplane_logits(head_->bitplane(), xq_, T, head_logits_, cs);
         } else {
