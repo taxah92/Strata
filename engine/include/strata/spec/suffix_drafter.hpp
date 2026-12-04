@@ -42,10 +42,12 @@ public:
 
 private:
     struct Slot {
-        uint64_t key = 0;             // trigram hash + 1 (0 = empty)
+        uint64_t key = 0;             // trigram hash + 1
         uint32_t pos[WAYS] = {};      // end positions, most recent first
+        uint16_t epoch = 0;           // matches epoch_ when occupied in the current generation
         uint8_t n = 0;
     };
+    static_assert(sizeof(Slot) == 32, "SuffixDrafter::Slot must stay 32 bytes");
     Slot* find_slot(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
 
@@ -53,6 +55,7 @@ private:
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
     size_t mask_ = 0;
+    uint16_t epoch_ = 1;
     int last_match_ = 0;
 };
 

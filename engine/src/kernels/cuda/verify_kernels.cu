@@ -1470,6 +1470,18 @@ __global__ void handoff_publish_kernel(float* dst, const float* __restrict__ a, 
 }
 
 // wait_flag_ge, with the GPU's clock as it arrives (t_in) and as it leaves (t_out), either may be null
+// Raise a mapped host flag from the device behind queued DMA transfers on the copy stream.
+// System-scope atomicMax preserves the monotonic max semantics of flag_raise_max across host and device.
+__global__ void raise_flag_dev_kernel(uint32_t* flag, uint32_t value) {
+    __threadfence_system();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600
+    atomicMax_system(flag, value);
+#else
+    atomicMax(flag, value);
+#endif
+    __threadfence_system();
+}
+
 __global__ void wait_flag_ge_stamped_kernel(const volatile uint32_t* flag, uint32_t value, volatile unsigned long long* t_in,
                                             volatile unsigned long long* t_out) {
     if (t_in != nullptr) *t_in = strata_now_ns();
@@ -1478,6 +1490,12 @@ __global__ void wait_flag_ge_stamped_kernel(const volatile uint32_t* flag, uint3
     if (t_out != nullptr) *t_out = strata_now_ns();
 }
 }  // namespace
+
+int raise_flag_dev(uint32_t* flag, uint32_t value, void* stream) {
+    if (flag == nullptr) return (int) cudaErrorInvalidValue;
+    raise_flag_dev_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+    return (int) cudaGetLastError();
+}
 
 void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream) {
     wait_handoff_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, err, timeout_ns);

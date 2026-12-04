@@ -1015,6 +1015,207 @@ void ensure_dyn_smem(int bytes) {
     }
 }
 
+
+
+// Specialized Q8_0 x Q8_1 Volta TC GEMM for n_in == 640 (NB == 20, shared-expert down):
+// BR=8, NT=160 (5 warps = 20 quarter-warps -> 1 Q8_0 block per quarter-warp, zero K-loop!),
+// 64-bit coalesced uint2 W loads overlapped with L2-hot Q8_1 loads; 17.25 KB smem -> 4 CTA/SM = 1 wave on N=2560.
+template <bool WIDE_M>
+__global__ void __launch_bounds__(160, WIDE_M ? 3 : 4)
+q8_volta_decode_nb20_v70_kernel(const uint8_t* __restrict__ w_base,
+                                const Q81Block* __restrict__ x_q8_1,
+                                float* __restrict__ y_base,
+                                int n_out, int ncols) {
+#if STRATA_Q8V_SM70
+    constexpr int NT = 160;
+    constexpr int NB = 20;
+    constexpr int W_STRIDE = 172;
+    constexpr int MCAP = WIDE_M ? 16 : 8;
+
+    __shared__ union {
+        struct {
+            uint32_t w[8][W_STRIDE];      //  5,504 B
+            __half xh[NB][MCAP][36];      // 11,520 B (M<=8) or 23,040 B (M<=16)
+            float xd[MCAP][NB];           //    640 B (M<=8) or  1,280 B (M<=16)
+        } pipe;
+        float out[5][8][MCAP];
+    } smem;
+
+    const int row0 = (int) blockIdx.x * 8;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int qp = (lane & 15) >> 2;
+    const int tl = (lane & 3) + 4 * (lane >> 4);
+    const int gg = lane & 3;
+    const int hh = lane >> 4;
+    const int c0 = gg & 2;
+
+    const int w_row = tid / 20;
+    const int c20 = tid - w_row * 20;
+    const bool valid_w = (row0 + w_row) < n_out;
+    const uint2* const rp = reinterpret_cast<const uint2*>(
+        w_base + (size_t) (valid_w ? (row0 + w_row) : 0) * (size_t) (NB * 34));
+    const uint2 w0 = valid_w ? __ldg(rp + c20) : make_uint2(0u, 0u);
+    const uint2 w1 = valid_w ? __ldg(rp + 20 + c20) : make_uint2(0u, 0u);
+    const uint2 w2 = valid_w ? __ldg(rp + 40 + c20) : make_uint2(0u, 0u);
+    const uint2 w3 = valid_w ? __ldg(rp + 60 + c20) : make_uint2(0u, 0u);
+    const uint2 w4 = (c20 < 5 && valid_w) ? __ldg(rp + 80 + c20) : make_uint2(0u, 0u);
+
+    const int total_x_halves = ncols * NB * 2;
+    for (int idx = tid; idx < total_x_halves; idx += NT) {
+        const int half_b = idx & 1;
+        const int lin_b = idx >> 1;
+        const int c = lin_b / NB;
+        const int bi = lin_b - c * NB;
+        const Q81Block* const xb = x_q8_1 + (size_t) c * (size_t) NB + bi;
+        const uint32_t* const xqp = reinterpret_cast<const uint32_t*>(xb->qs) + half_b * 4;
+        uint2* const dst = reinterpret_cast<uint2*>(&smem.pipe.xh[bi][c][half_b * 16]);
+        dst[0] = q8v_i8x4_to_f16x4(__ldg(xqp + 0));
+        dst[1] = q8v_i8x4_to_f16x4(__ldg(xqp + 1));
+        dst[2] = q8v_i8x4_to_f16x4(__ldg(xqp + 2));
+        dst[3] = q8v_i8x4_to_f16x4(__ldg(xqp + 3));
+        if (half_b == 0) smem.pipe.xd[c][bi] = __low2float(__ldg(&xb->ds));
+    }
+    if (ncols < MCAP) {
+        const int total_z = (MCAP - ncols) * NB * 8;
+        for (int i = tid; i < total_z; i += NT) {
+            const int k4 = i & 7;
+            const int t0 = i >> 3;
+            const int c = ncols + t0 / NB;
+            const int bi = t0 % NB;
+            *reinterpret_cast<uint2*>(&smem.pipe.xh[bi][c][k4 * 4]) = make_uint2(0u, 0u);
+        }
+        const int total_zd = (MCAP - ncols) * NB;
+        for (int i = tid; i < total_zd; i += NT) {
+            const int c = ncols + i / NB;
+            const int bi = i % NB;
+            smem.pipe.xd[c][bi] = 0.0f;
+        }
+    }
+
+    uint2* const dst_w = reinterpret_cast<uint2*>(&smem.pipe.w[w_row][0]);
+    dst_w[c20] = w0;
+    dst_w[20 + c20] = w1;
+    dst_w[40 + c20] = w2;
+    dst_w[60 + c20] = w3;
+    if (c20 < 5) dst_w[80 + c20] = w4;
+    __syncthreads();
+
+    float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    auto mma_one_block = [&](int bi, int col_off, float (&acc)[8]) {
+        const int r = tl;
+        const int pair = bi >> 1;
+        const int odd = bi & 1;
+        const uint32_t* const wr = &smem.pipe.w[r][pair * 17];
+        const uint16_t d_bits = odd == 0 ? static_cast<uint16_t>(wr[0] & 0xffffu)
+                                         : static_cast<uint16_t>(wr[8] >> 16);
+        const float dw = __half2float(__ushort_as_half(d_bits));
+        const __half* const xb = &smem.pipe.xh[bi][col_off + tl][0];
+
+        float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        uint32_t prev = odd == 0 ? wr[0] : 0u;
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            uint32_t q4;
+            if (odd == 0) {
+                const uint32_t cur = wr[kk + 1];
+                q4 = __funnelshift_r(prev, cur, 16);
+                prev = cur;
+            } else {
+                q4 = wr[9 + kk];
+            }
+            q8v_mma_m8n8k4(d, q8v_i8x4_to_f16x4(q4), *reinterpret_cast<const uint2*>(xb + kk * 4));
+        }
+        const float dw_other = __shfl_xor_sync(0xffffffffu, dw, 2);
+        const float dw0 = (lane & 2) ? dw_other : dw;
+        const float dw1 = (lane & 2) ? dw : dw_other;
+        const float dx0 = smem.pipe.xd[col_off + c0][bi];
+        const float dx1 = smem.pipe.xd[col_off + c0 + 1][bi];
+        const float dx2 = smem.pipe.xd[col_off + c0 + 4][bi];
+        const float dx3 = smem.pipe.xd[col_off + c0 + 5][bi];
+        acc[0] = fmaf(dw0 * dx0, d[0], acc[0]);
+        acc[1] = fmaf(dw0 * dx1, d[1], acc[1]);
+        acc[2] = fmaf(dw1 * dx0, d[2], acc[2]);
+        acc[3] = fmaf(dw1 * dx1, d[3], acc[3]);
+        acc[4] = fmaf(dw0 * dx2, d[4], acc[4]);
+        acc[5] = fmaf(dw0 * dx3, d[5], acc[5]);
+        acc[6] = fmaf(dw1 * dx2, d[6], acc[6]);
+        acc[7] = fmaf(dw1 * dx3, d[7], acc[7]);
+    };
+
+    if constexpr (!WIDE_M) {
+        mma_one_block(warp * 4 + qp, 0, acc0);
+    } else {
+        const int kb2 = qp & 1;
+        const int cg = qp >> 1;
+        mma_one_block(warp * 4 + kb2, cg * 8, acc0);
+        mma_one_block(warp * 4 + 2 + kb2, cg * 8, acc1);
+    }
+    __syncthreads();
+
+    if constexpr (!WIDE_M) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc0[i] += __shfl_xor_sync(0xffffffffu, acc0[i], 4);
+            acc0[i] += __shfl_xor_sync(0xffffffffu, acc0[i], 8);
+        }
+        if (qp == 0) {
+            const int r0 = (gg & 1) + 4 * hh;
+            const int r1 = r0 + 2;
+            smem.out[warp][r0][c0] = acc0[0];
+            smem.out[warp][r0][c0 + 1] = acc0[1];
+            smem.out[warp][r1][c0] = acc0[2];
+            smem.out[warp][r1][c0 + 1] = acc0[3];
+            smem.out[warp][r0][c0 + 4] = acc0[4];
+            smem.out[warp][r0][c0 + 5] = acc0[5];
+            smem.out[warp][r1][c0 + 4] = acc0[6];
+            smem.out[warp][r1][c0 + 5] = acc0[7];
+        }
+    } else {
+        const int kb2 = qp & 1;
+        const int cg = qp >> 1;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc0[i] += __shfl_xor_sync(0xffffffffu, acc0[i], 4);
+            acc1[i] += __shfl_xor_sync(0xffffffffu, acc1[i], 4);
+            acc0[i] += acc1[i];
+        }
+        if (kb2 == 0) {
+            const int col_off = cg * 8;
+            const int r0 = (gg & 1) + 4 * hh;
+            const int r1 = r0 + 2;
+            smem.out[warp][r0][col_off + c0] = acc0[0];
+            smem.out[warp][r0][col_off + c0 + 1] = acc0[1];
+            smem.out[warp][r1][col_off + c0] = acc0[2];
+            smem.out[warp][r1][col_off + c0 + 1] = acc0[3];
+            smem.out[warp][r0][col_off + c0 + 4] = acc0[4];
+            smem.out[warp][r0][col_off + c0 + 5] = acc0[5];
+            smem.out[warp][r1][col_off + c0 + 4] = acc0[6];
+            smem.out[warp][r1][col_off + c0 + 5] = acc0[7];
+        }
+    }
+    __syncthreads();
+
+    constexpr int total_out = 8 * MCAP;
+    for (int idx = tid; idx < total_out; idx += NT) {
+        const int r = idx / MCAP;
+        const int c = idx % MCAP;
+        if (c < ncols && row0 + r < n_out) {
+            const float sum = ((smem.out[0][r][c] + smem.out[1][r][c]) +
+                               (smem.out[2][r][c] + smem.out[3][r][c])) +
+                              smem.out[4][r][c];
+            y_base[(size_t) c * (size_t) n_out + (size_t) (row0 + r)] = sum;
+        }
+    }
+#else
+    (void) w_base; (void) x_q8_1; (void) y_base; (void) n_out; (void) ncols;
+    __trap();
+#endif
+}
+
 #endif  // !__HIPCC__
 
 }  // namespace
@@ -1200,6 +1401,47 @@ bool q8_volta_decode_mmvq(const void* W_q8_0, const void* x_q8_1, float* y,
                           int n_in, int n_out, int ncols, void* stream) {
     const Q8VoltaSeg seg{W_q8_0, y, n_out};
     return q8_volta_decode_seg(&seg, 1, x_q8_1, n_in, ncols, stream);
+}
+
+bool q8_volta_sh_down_enabled() {
+#if !defined(__HIPCC__)
+    if (!device_is_sm70()) return false;
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_SH_DOWN_V70");
+        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+bool q8_volta_decode_nb20(const void* W_q8_0, const void* x_q8_1, float* y,
+                          int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__)
+    if (!device_is_sm70() || !W_q8_0 || !x_q8_1 || !y || !stream) return false;
+    if (n_in != 640 || n_out < 1 || ncols < 1 || ncols > 16) return false;
+    if ((reinterpret_cast<uintptr_t>(W_q8_0) & 7u) != 0) return false;
+    static const bool carveout_init = [] {
+        cudaFuncSetAttribute(q8_volta_decode_nb20_v70_kernel<false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        cudaFuncSetAttribute(q8_volta_decode_nb20_v70_kernel<true>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        return true;
+    }();
+    (void) carveout_init;
+    const unsigned grid = (unsigned) ((n_out + 7) / 8);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* w = static_cast<const uint8_t*>(W_q8_0);
+    const auto* xq = static_cast<const Q81Block*>(x_q8_1);
+    if (ncols > 8) q8_volta_decode_nb20_v70_kernel<true><<<grid, 160, 0, s>>>(w, xq, y, n_out, ncols);
+    else q8_volta_decode_nb20_v70_kernel<false><<<grid, 160, 0, s>>>(w, xq, y, n_out, ncols);
+    return true;
+#else
+    return false;
+#endif
 }
 
 }  // namespace strata::kernels

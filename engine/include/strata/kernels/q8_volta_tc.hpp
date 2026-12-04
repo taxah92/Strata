@@ -60,4 +60,13 @@ struct Q8VoltaSeg {
 bool q8_volta_decode_seg(const Q8VoltaSeg* segs, int n_segs, const void* x_q8_1,
                          int n_in, int ncols, void* stream);
 
+/// True when STRATA_SH_DOWN_V70 is enabled for Q8_0 Volta TC NB=20 shared-expert down (default ON on sm_70; =0 disables).
+bool q8_volta_sh_down_enabled();
+
+/// Specialized Q8_0 x Q8_1 Volta TC GEMM for n_in == 640 (NB == 20, shared-expert down, ncols in [1..16]):
+/// BR=8, NT=160 (5 warps = 20 quarter-warps -> 1 Q8_0 block per quarter-warp, zero K-loop, 1 wave on N=2560).
+/// Every column j is bitwise equal across ncols = 1..16.
+bool q8_volta_decode_nb20(const void* W_q8_0, const void* x_q8_1, float* y,
+                          int n_in, int n_out, int ncols, void* stream);
+
 }  // namespace strata::kernels
