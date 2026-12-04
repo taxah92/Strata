@@ -55,6 +55,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q8_volta_tc.hpp"
 #include "strata/kernels/q6k_volta_tc.hpp"
+#include "strata/kernels/router_volta_tc.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -1252,6 +1253,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        router_v70_scratch_ = b.take<uint8_t>(strata::kernels::router_v70_tc_scratch_bytes());
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
@@ -2829,7 +2831,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
+        bool router_v70_used = false;
+        const bool need_router_logits = (g_route_prior() > 0.0f) || (route_resident_cfg().margin > 0.0f);
+        if (dec_batch && n >= router_v70_tc_min_t() && n <= 8 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10 &&
+            router_v70_tc_enabled() && router_v70_scratch_ != nullptr) {
+            try {
+                router_v70_used = router_top10_v70_tc(
+                    mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                    w_sgi != nullptr ? (const uint16_t*) w_sgi->data : nullptr,
+                    w_sgi != nullptr ? (sh_g_ + tb) : nullptr,
+                    need_router_logits ? (logits_ + tb * NE) : nullptr,
+                    ids_ + tb * K, w_ + tb * K, router_v70_scratch_,
+                    N, NE, (int) K, n, cs);
+                if (router_v70_used && w_sgi != nullptr) sg_ready = true;
+            } catch (const std::exception& e) { err = "verify router v70: " + std::string(e.what()); return false; }
+        }
+        if (router_v70_used) {
+            // Single-launch Volta sm_70 FP16 TC fused router + top-10 (+ optional sh_g).
+        } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
             try {
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
@@ -2856,7 +2875,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
-        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
+        strata::dispatch::notef("router layer: v70_tc=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) router_v70_used, (long) sg_ready, (long) (g_route_prior() > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
