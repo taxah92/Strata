@@ -4690,8 +4690,17 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) { strata::core::flag_r
 // rises and the graph waits for "flag B >= layer + 1", so raising it on the spot for a layer with nothing to copy
 // releases an earlier layer (or the other token group of a split window) whose uploads are still in flight.
 void Verifier::raise_flag_b_ordered(uint32_t want) {
-    FlagSet& fs = flag_sets_[(want - 1) % (sizeof flag_sets_ / sizeof flag_sets_[0])];
-    const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want);
+    static const bool dev_flag = [] {
+        const char* v = std::getenv("STRATA_DMA_DEVICE_FLAG");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    cudaError_t e = cudaSuccess;
+    if (dev_flag && copy_used_ && copy_ != nullptr && m_flagB_ != nullptr) {
+        e = (cudaError_t) strata::kernels::raise_flag_dev(m_flagB_, want, copy_);
+    } else {
+        FlagSet& fs = flag_sets_[(want - 1) % (sizeof flag_sets_ / sizeof flag_sets_[0])];
+        e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want);
+    }
     if (e != cudaSuccess) {
         // The flag was not raised: the consumers must not be released to staging that is still being written.
         std::fprintf(stderr, "strata DMA: ordered flag B completion failed: %s\n", cudaGetErrorString(e));

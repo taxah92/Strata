@@ -81,6 +81,10 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
+/// Raise a mapped host flag from the device: *flag = max(*flag, value) after a system fence, so a graph that spins on it
+/// (wait_flag_ge / wait_flag_ge_or) sees the value behind queued copy-stream DMA transfers without a host callback.
+/// Returns cudaError_t cast to int (0 == cudaSuccess) so callers can fail-safe if the launch fails.
+int raise_flag_dev(uint32_t* flag, uint32_t value, void* stream);
 /// BW-5 (STRATA_L2_PF=1): device ranges to pull into the L2 cache.  `l2_prefetch_ranges` issues a prefetch hint for every
 /// byte of them (`cp.async.bulk.prefetch.L2` on sm_90+, `prefetch.global.L2` below); it reads and writes nothing, so every
 /// value the window computes is unchanged.  A no-op on HIP.

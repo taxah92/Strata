@@ -223,14 +223,107 @@ void bench_decode(cudaStream_t st) {
     cudaEventDestroy(e1);
 }
 
+void bench_sh_down(cudaStream_t st) {
+    constexpr int NL = 48;
+    constexpr int n_in = 640;
+    constexpr int n_out = 2560;
+    const size_t w_bytes = (size_t) n_out * (n_in / 32) * 34u;
+    const int Ms[] = {1, 2, 4, 5, 6, 8, 10, 12, 16};
+    const int iters = 30;
+
+    std::vector<void*> ws(NL, nullptr);
+    for (int l = 0; l < NL; ++l) {
+        ck(cudaMalloc(&ws[l], w_bytes), "sh w");
+        cudaMemset(ws[l], 0x21, w_bytes);
+    }
+    float *d_gate = nullptr, *d_up = nullptr, *d_out = nullptr;
+    void *d_q8 = nullptr, *d_q8_il = nullptr;
+    ck(cudaMalloc(&d_gate, (size_t) 16 * n_in * 4), "sh g");
+    ck(cudaMalloc(&d_up, (size_t) 16 * n_in * 4), "sh u");
+    ck(cudaMalloc(&d_out, (size_t) 16 * n_out * 4), "sh o");
+    ck(cudaMalloc(&d_q8, (size_t) 16 * k::native_q8_1_bytes(n_in, 1)), "sh q8");
+    ck(cudaMalloc(&d_q8_il, (size_t) 16 * k::native_q8_1_bytes(n_in, 1) + 4096), "sh q8il");
+    cudaMemset(d_gate, 0x3f, (size_t) 16 * n_in * 4);
+    cudaMemset(d_up, 0x3f, (size_t) 16 * n_in * 4);
+
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+
+    std::printf("\n=== 48L SHARED EXPERT DOWN (640 -> 2560, Q8_0): dp4a vs nb20-TC vs fused-TC (CUDA Graph) ===\n");
+    std::printf("%3s | %9s %7s | %9s %7s | %9s %7s\n",
+                "M", "dp4a ms", "us/L", "nb20 ms", "vs dp4a", "oldTC ms", "vs dp4a");
+
+    for (int m : Ms) {
+        auto time_graph = [&](auto&& fn) {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "cap b");
+            fn();
+            ck(cudaStreamEndCapture(st, &g), "cap e");
+            ck(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0), "inst");
+            for (int i = 0; i < 4; ++i) ck(cudaGraphLaunch(ge, st), "warm");
+            cudaEventRecord(e0, st);
+            for (int i = 0; i < iters; ++i) ck(cudaGraphLaunch(ge, st), "run");
+            cudaEventRecord(e1, st);
+            ck(cudaEventSynchronize(e1), "sync");
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
+            return (double) ms / iters;
+        };
+
+        const size_t qcb = k::native_q8_1_bytes(n_in, 1);
+        auto run_swiglu = [&]() {
+            for (int c0 = 0; c0 < m; c0 += 8) {
+                const int nc = std::min(8, m - c0);
+                k::native_swiglu_quantize_q8_1(d_gate + (size_t) c0 * n_in, d_up + (size_t) c0 * n_in,
+                                               static_cast<uint8_t*>(d_q8) + (size_t) c0 * qcb, n_in, nc, st);
+            }
+        };
+        const double ms_dp4a = time_graph([&]() {
+            for (int l = 0; l < NL; ++l) {
+                run_swiglu();
+                for (int c0 = 0; c0 < m; c0 += 8) {
+                    const int nc = std::min(8, m - c0);
+                    k::native_q8_0_mmvq(ws[l], static_cast<const uint8_t*>(d_q8) + (size_t) c0 * qcb,
+                                        d_out + (size_t) c0 * n_out, n_in, n_out, nc, st);
+                }
+            }
+        });
+        const double ms_nb20 = time_graph([&]() {
+            for (int l = 0; l < NL; ++l) {
+                run_swiglu();
+                k::q8_volta_decode_nb20(ws[l], d_q8, d_out, n_in, n_out, m, st);
+            }
+        });
+        const double ms_oldtc = time_graph([&]() {
+            for (int l = 0; l < NL; ++l) {
+                run_swiglu();
+                k::q8_volta_decode_mmvq(ws[l], d_q8, d_out, n_in, n_out, m, st);
+            }
+        });
+        std::printf("%3d | %9.3f %7.2f | %9.3f %6.2fx | %9.3f %6.2fx\n",
+                    m, ms_dp4a, ms_dp4a * 1000.0 / NL,
+                    ms_nb20, ms_dp4a / ms_nb20,
+                    ms_oldtc, ms_dp4a / ms_oldtc);
+    }
+
+    for (auto* w : ws) cudaFree(w);
+    cudaFree(d_gate); cudaFree(d_up); cudaFree(d_out); cudaFree(d_q8); cudaFree(d_q8_il);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool do_pf = true, do_dec = true;
+    bool do_pf = true, do_dec = true, do_sh = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--prefill-only") == 0) do_dec = false;
         if (std::strcmp(argv[i], "--decode-only") == 0) do_pf = false;
+        if (std::strcmp(argv[i], "--sh-down-only") == 0) { do_pf = false; do_dec = false; do_sh = true; }
     }
     cudaDeviceProp prop;
     ck(cudaGetDeviceProperties(&prop, 0), "props");
@@ -238,7 +331,8 @@ int main(int argc, char** argv) {
     cudaStream_t st;
     ck(cudaStreamCreate(&st), "stream");
     if (do_pf) bench_prefill(st);
-    if (do_dec) bench_decode(st);
+    if (do_dec) { bench_decode(st); bench_sh_down(st); }
+    else if (do_sh) bench_sh_down(st);
     cudaStreamDestroy(st);
     return 0;
 }

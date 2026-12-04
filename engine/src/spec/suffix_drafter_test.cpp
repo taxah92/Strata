@@ -176,6 +176,38 @@ void unit_tests() {
         check(bad == 0, "randomized proposals are real continuations within bounds");
         check(proposals > 1000, "randomized test exercised proposals");
     }
+    {   // epoch-based reset hides previous history and allows clean reuse across repeated resets
+        SuffixDrafter d(3, 32, 64);
+        const std::vector<int32_t> doc1 = {10, 11, 12, 13, 14, 15};
+        const std::vector<int32_t> doc2 = {20, 21, 22, 23, 24, 25};
+        int32_t out[4];
+        d.append(doc1.data(), doc1.size());
+        d.reset();
+        check(d.size() == 0 && d.last_match() == 0, "reset clears history and last_match");
+        const int32_t q1[] = {10, 11, 12};
+        d.append(q1, 3);
+        check(d.propose(3, out) == 0, "reset hides trigrams from previous epoch");
+        d.reset();
+        d.append(doc2.data(), doc2.size());
+        const int32_t q2[] = {20, 21, 22};
+        d.append(q2, 3);
+        const int n = d.propose(3, out);
+        check(n == 3 && out[0] == 23 && out[2] == 25, "propose works after repeated reset");
+
+        // verify uint16_t epoch wraparound (65536 resets) clears stale slots cleanly
+        for (int r = 0; r < 65540; ++r) {
+            if (r == 0 || r == 65534 || r == 65535) {
+                d.append(doc1.data(), doc1.size());
+            }
+            d.reset();
+        }
+        d.append(q1, 3);
+        check(d.propose(3, out) == 0, "epoch wraparound leaves no stale trigrams");
+        d.append(doc1.data(), doc1.size());
+        d.append(q1, 3);
+        const int nw = d.propose(3, out);
+        check(nw == 3 && out[0] == 13 && out[2] == 15, "propose works after epoch wraparound");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace
